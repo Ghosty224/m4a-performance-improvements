@@ -10,9 +10,6 @@ pub type Fill = fn(u32, usize, &mut dyn FnMut(usize, f32, f32));
 pub struct Radio {
     manager: u64,
     pub station: u64,
-    moved: u64,
-    count: u32,
-    wheel: u32,
 }
 
 type ApuEnqueue = extern "system" fn(*mut c_void, *mut u8, *mut u32) -> i32;
@@ -39,6 +36,8 @@ const SETTINGS: usize = 0x360;
 const SETTINGS_AT: u64 = 0x800;
 const SETTINGS_MAX: usize = 0x400;
 const NAME: usize = 8;
+const ORDER: usize = 0xc;
+const ORDER_STEP: u32 = 1000;
 const SPEECH_COUNT: usize = 0x38;
 const TRACK_COUNT: usize = 0x3c;
 const ITEM_COUNT: usize = 0x14;
@@ -220,9 +219,10 @@ impl Radio {
             return None;
         }
         let current = current_station();
-        if let Some(radio) = Radio::adopt(manager, &list, count, wheel, name_hash(name)) {
-            vicehook::log(&format!("station {name} kept from the last load at {}", wheel - 1));
-            return Some(radio);
+        let hash = name_hash(name);
+        if let Some(&station) = list[..count as usize].iter().find(|s| settings_hash(**s) == Some(hash)) {
+            vicehook::log(&format!("station {name} kept from the last load"));
+            return Some(Radio { manager, station });
         }
         let candidates: Vec<(u64, [u8; STATION_SIZE], Vec<u8>)> = list[1..wheel as usize].iter().copied().filter(|s| *s != current).filter_map(|s| {
             let object = station_object(s)?;
@@ -250,7 +250,9 @@ impl Radio {
             object[at..at + 8].copy_from_slice(&(station + to as u64).to_le_bytes());
         }
         object[SETTINGS..SETTINGS + 8].copy_from_slice(&copy.to_le_bytes());
-        settings[NAME..NAME + 4].copy_from_slice(&name_hash(name).to_le_bytes());
+        let last = list[..count as usize].iter().filter_map(|s| read_u64(s + SETTINGS as u64)).filter_map(|at| read_u32(at + ORDER as u64)).max().unwrap_or(0);
+        settings[NAME..NAME + 4].copy_from_slice(&hash.to_le_bytes());
+        settings[ORDER..ORDER + 4].copy_from_slice(&(last + ORDER_STEP).to_le_bytes());
         if !write(copy, &settings) || !write(station, &object) {
             return None;
         }
@@ -261,36 +263,41 @@ impl Radio {
             && write(manager + WHEEL, &(wheel + 1).to_le_bytes())
             && write(manager + CHANGED, &[1]);
         vicehook::log(&format!("station {name} added at {wheel} as {station:#x}, a copy of {template:#x} ({} tracks, {} speech refs), ok {ok}", u32_at(&settings, TRACK_COUNT), u32_at(&settings, SPEECH_COUNT)));
-        Some(Radio { manager, station, moved, count, wheel })
+        Some(Radio { manager, station })
     }
 
     pub fn remove(&self) {
         let base = BASE.load(Ordering::SeqCst);
-        if read_u64(base + RADIO) != Some(self.manager) || read_u64(self.manager + LIST + u64::from(self.wheel) * 8) != Some(self.station) {
+        if read_u64(base + RADIO) != Some(self.manager) {
             return;
         }
         if current_station() == self.station {
             vicehook::log("station playing at unload: kept for the next load");
             return;
         }
-        let ok = write(self.manager + WHEEL, &self.wheel.to_le_bytes())
-            && write(self.manager + LIST + u64::from(self.wheel) * 8, &self.moved.to_le_bytes())
-            && write(self.manager + COUNT, &self.count.to_le_bytes())
-            && write(self.manager + LIST + u64::from(self.count) * 8, &0u64.to_le_bytes())
+        let (Some(count), Some(wheel)) = (read_u32(self.manager + COUNT), read_u32(self.manager + WHEEL)) else {
+            return;
+        };
+        let mut list = vec![0u64; count.min(255) as usize];
+        if !read(self.manager + LIST, &mut list) {
+            return;
+        }
+        let Some(at) = list.iter().position(|s| *s == self.station) else {
+            return;
+        };
+        list.remove(at);
+        list.push(0);
+        let bytes: Vec<u8> = list.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let ok = write(self.manager + LIST, &bytes)
+            && write(self.manager + COUNT, &(count - 1).to_le_bytes())
+            && write(self.manager + WHEEL, &(if (at as u32) < wheel { wheel - 1 } else { wheel }).to_le_bytes())
             && write(self.manager + CHANGED, &[1]);
         vicehook::log(&format!("station removed ok {ok}"));
     }
 }
 
-impl Radio {
-    fn adopt(manager: u64, list: &[u64], count: u32, wheel: u32, hash: u32) -> Option<Radio> {
-        let station = list[wheel as usize - 1];
-        let settings = read_u64(station + SETTINGS as u64)?;
-        if read_u32(settings + NAME as u64)? != hash {
-            return None;
-        }
-        Some(Radio { manager, station, moved: list[count as usize - 1], count: count - 1, wheel: wheel - 1 })
-    }
+fn settings_hash(station: u64) -> Option<u32> {
+    read_u32(read_u64(station + SETTINGS as u64)? + NAME as u64)
 }
 
 fn station_object(station: u64) -> Option<[u8; STATION_SIZE]> {
