@@ -114,6 +114,9 @@ extern "C" fn script_main() {
         }
         if tick % 50 == 0 {
             vicehook::log(&format!("tuned {tuned}, {blocks} blocks followed, {} outputs replaced, playing {}", larp::replaced(), playing.as_ref().map(describe).unwrap_or_default()));
+            if tuned && blocks == 0 {
+                vicehook::log(&larp::describe(ours.station));
+            }
         }
     }
 }
