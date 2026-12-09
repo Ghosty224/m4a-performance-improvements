@@ -34,6 +34,7 @@ const CURRENT: u64 = 0xF60;
 const STATION_SIZE: usize = 0x660;
 const SETTINGS: usize = 0x360;
 const SETTINGS_AT: u64 = 0x800;
+const HANDOVER: u64 = 0xF00;
 const SETTINGS_MAX: usize = 0x400;
 const NAME: usize = 8;
 const ORDER: usize = 0xc;
@@ -221,7 +222,7 @@ impl Radio {
         let current = current_station();
         let hash = name_hash(name);
         if let Some(&station) = list[..count as usize].iter().find(|s| settings_hash(**s) == Some(hash)) {
-            vicehook::log(&format!("station {name} kept from the last load"));
+            vicehook::log(&format!("station {name} kept from the last load, {} track headers handed over", take_over(station)));
             return Some(Radio { manager, station });
         }
         let candidates: Vec<(u64, [u8; STATION_SIZE], Vec<u8>)> = list[1..wheel as usize].iter().copied().filter(|s| *s != current).filter_map(|s| {
@@ -272,6 +273,7 @@ impl Radio {
             return;
         }
         if current_station() == self.station {
+            hand_over(self.station);
             vicehook::log("station playing at unload: kept for the next load");
             return;
         }
@@ -294,6 +296,45 @@ impl Radio {
             && write(self.manager + CHANGED, &[1]);
         vicehook::log(&format!("station removed ok {ok}"));
     }
+}
+
+fn hand_over(station: u64) {
+    let Some(headers) = HEADERS.lock().ok().and_then(|h| h.clone()) else {
+        return;
+    };
+    let mut data: Vec<u64> = vec![headers.len() as u64];
+    data.extend(headers.iter().flat_map(|(dest, (file, offset))| [*dest, *file, *offset]));
+    let size = data.len() * 8;
+    let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x04) } as u64;
+    if memory == 0 {
+        return;
+    }
+    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if !write(memory, &bytes) || !write(station + HANDOVER, &memory.to_le_bytes()) {
+        unsafe { VirtualFree(memory as *mut c_void, 0, 0x8000) };
+    }
+}
+
+fn take_over(station: u64) -> usize {
+    let Some(memory) = read_u64(station + HANDOVER).filter(|m| *m != 0) else {
+        return 0;
+    };
+    write(station + HANDOVER, &0u64.to_le_bytes());
+    let count = read_u64(memory).unwrap_or(0).min(READS_KEPT as u64) as usize;
+    let mut data = vec![0u64; count * 3];
+    let read_ok = read(memory + 8, &mut data);
+    unsafe { VirtualFree(memory as *mut c_void, 0, 0x8000) };
+    let Ok(mut headers) = HEADERS.lock() else {
+        return 0;
+    };
+    if !read_ok {
+        return 0;
+    }
+    let map = headers.get_or_insert_with(HashMap::new);
+    for entry in data.chunks_exact(3) {
+        map.entry(entry[0]).or_insert((entry[1], entry[2]));
+    }
+    count
 }
 
 fn settings_hash(station: u64) -> Option<u32> {
@@ -584,6 +625,7 @@ pub fn name_hash(text: &str) -> u32 {
 unsafe extern "system" {
     fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
     fn ReadProcessMemory(process: *mut c_void, at: *const c_void, out: *mut c_void, size: usize, done: *mut usize) -> i32;
     fn WriteProcessMemory(process: *mut c_void, at: *mut c_void, data: *const c_void, size: usize, done: *mut usize) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
