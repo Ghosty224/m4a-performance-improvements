@@ -10,7 +10,6 @@ pub type Fill = fn(u32, usize, &mut dyn FnMut(usize, f32, f32));
 pub struct Radio {
     manager: u64,
     pub station: u64,
-    pub index: u32,
     moved: u64,
     count: u32,
     wheel: u32,
@@ -29,18 +28,27 @@ const STORAGE_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x
 const VOICE_UPDATE: u64 = 0x04E6_4710;
 const VOICE_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x58];
 
-const GET_PLAYER_RADIO_STATION_INDEX: u64 = 0x3F95_236C_1750_883B;
 
 const LIST: u64 = 0x40;
 const COUNT: u64 = 0x840;
 const WHEEL: u64 = 0x964;
 const CHANGED: u64 = 0x978;
-const SETTINGS: u64 = 0x360;
-const STATION_SIZE: usize = 0x670;
-const SETTINGS_SIZE: usize = 0x400;
+const CURRENT: u64 = 0xF60;
+const STATION_SIZE: usize = 0x660;
+const SETTINGS: usize = 0x360;
+const SETTINGS_AT: u64 = 0x800;
+const SETTINGS_MAX: usize = 0x400;
 const NAME: usize = 8;
-const ITEMS: u64 = 0x20;
-const ITEM_COUNT: u64 = 0x14;
+const SPEECH_COUNT: usize = 0x38;
+const TRACK_COUNT: usize = 0x3c;
+const ITEM_COUNT: usize = 0x14;
+const ITEMS: usize = 0x20;
+const ITEMS_END: usize = 0x120;
+const HISTORY: usize = 0x1c8;
+const POSITION: usize = 0x3a0;
+const NO_POSITION: u64 = 0xBFF0_0000_0000_0000;
+const SELF: [(usize, usize); 4] = [(0, 0), (0x18, 0x20), (0x190, 0x198), (0x268, 0x270)];
+const FRESH: [(usize, usize); 7] = [(0x120, 0x158), (0x168, 0x188), (0x198, 0x260), (0x270, 0x340), (0x350, 0x360), (0x390, 0x3a8), (0x3e8, 0x600)];
 const ITEM_PLAYER: u64 = 0x318;
 const PLAYER_SLOT: u64 = 0x48;
 const SLOT_ENTRY: u64 = 0x8;
@@ -74,6 +82,7 @@ const STREAMS: usize = 256;
 const MAX_OUTPUT: usize = 0x8000;
 const SENTINEL: u32 = 0x7FC0_DEAD;
 const FRESH_FOR: u32 = 3;
+const STARTS_KEPT_FOR: u32 = 50;
 
 static BASE: AtomicU64 = AtomicU64::new(0);
 static FILL: AtomicUsize = AtomicUsize::new(0);
@@ -94,6 +103,7 @@ static FIRST: OnceLock<()> = OnceLock::new();
 static HEADERS: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
 static BLOCKS: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
 static RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static STARTS: Mutex<Vec<((u64, u64), u32)>> = Mutex::new(Vec::new());
 
 pub fn install(base: u64, fill: Fill) -> bool {
     BASE.store(base, Ordering::SeqCst);
@@ -141,7 +151,15 @@ pub fn follow(station: u64) -> usize {
     let Some(headers) = HEADERS.lock().ok().and_then(|h| h.as_ref().map(|h| h.clone())) else {
         return 0;
     };
-    let starts: Vec<(u64, u64)> = items(station).into_iter().filter_map(header_of).filter_map(|h| headers.get(&h).copied()).collect();
+    let tick = TICK.load(Ordering::SeqCst);
+    let seen: Vec<(u64, u64)> = items(station).into_iter().filter_map(header_of).filter_map(|h| headers.get(&h).copied()).collect();
+    let Ok(mut kept) = STARTS.lock() else {
+        return 0;
+    };
+    kept.retain(|(start, at)| !seen.contains(start) && at + STARTS_KEPT_FOR >= tick);
+    kept.extend(seen.into_iter().map(|start| (start, tick)));
+    let starts: Vec<(u64, u64)> = kept.iter().map(|(start, _)| *start).collect();
+    drop(kept);
     let ranges: Vec<(u64, u64)> = BLOCKS
         .lock()
         .ok()
@@ -158,8 +176,8 @@ pub fn replaced() -> u32 {
     REPLACED.swap(0, Ordering::Relaxed)
 }
 
-pub fn player_station() -> u32 {
-    vicehook::call(GET_PLAYER_RADIO_STATION_INDEX, &[])[0] as u32
+pub fn current_station() -> u64 {
+    read_u64(BASE.load(Ordering::SeqCst) + RADIO).and_then(|manager| read_u64(manager + CURRENT)).unwrap_or(0)
 }
 
 pub fn uninstall() {
@@ -201,23 +219,39 @@ impl Radio {
         if !read(manager + LIST, &mut list) {
             return None;
         }
-        let playing = station_at(manager, player_station());
-        let Some((template, settings)) = (1..wheel as usize).map(|i| list[i]).filter(|s| *s != playing && *s != 0).find_map(template) else {
+        let current = current_station();
+        if let Some(radio) = Radio::adopt(manager, &list, count, wheel, name_hash(name)) {
+            vicehook::log(&format!("station {name} kept from the last load at {}", wheel - 1));
+            return Some(radio);
+        }
+        let candidates: Vec<(u64, [u8; STATION_SIZE], Vec<u8>)> = list[1..wheel as usize].iter().copied().filter(|s| *s != current).filter_map(|s| {
+            let object = station_object(s)?;
+            Some((s, object, settings_record(u64_at(&object, SETTINGS))?))
+        }).collect();
+        let Some((template, mut object, mut settings)) = candidates.into_iter().max_by_key(|(_, _, settings)| (u32_at(settings, SPEECH_COUNT) == 0, u32_at(settings, TRACK_COUNT))) else {
             vicehook::log("no idle wheel station to copy: no station added");
+            return None;
+        };
+        let Some(fresh) = list[wheel as usize..count as usize].iter().copied().filter_map(station_object).find(is_fresh) else {
+            vicehook::log("no unplayed station to take a fresh state from: no station added");
             return None;
         };
         let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x04) } as u64;
         if memory == 0 {
             return None;
         }
-        let station = memory;
-        let copy = memory + 0x800;
-        let mut object = template.0;
-        let mut data = settings;
-        fresh(&mut object, station);
-        object[SETTINGS as usize..SETTINGS as usize + 8].copy_from_slice(&copy.to_le_bytes());
-        data[NAME..NAME + 4].copy_from_slice(&name_hash(name).to_le_bytes());
-        if !write(copy, &data) || !write(station, &object) {
+        let (station, copy) = (memory, memory + SETTINGS_AT);
+        for (from, to) in FRESH {
+            object[from..to].copy_from_slice(&fresh[from..to]);
+        }
+        object[ITEM_COUNT..ITEM_COUNT + 4].fill(0);
+        object[ITEMS..ITEMS_END].fill(0);
+        for (at, to) in SELF {
+            object[at..at + 8].copy_from_slice(&(station + to as u64).to_le_bytes());
+        }
+        object[SETTINGS..SETTINGS + 8].copy_from_slice(&copy.to_le_bytes());
+        settings[NAME..NAME + 4].copy_from_slice(&name_hash(name).to_le_bytes());
+        if !write(copy, &settings) || !write(station, &object) {
             return None;
         }
         let moved = list[wheel as usize];
@@ -225,9 +259,9 @@ impl Radio {
             && write(manager + COUNT, &(count + 1).to_le_bytes())
             && write(manager + LIST + u64::from(wheel) * 8, &station.to_le_bytes())
             && write(manager + WHEEL, &(wheel + 1).to_le_bytes())
-            && write(manager + CHANGED, &1u32.to_le_bytes());
-        vicehook::log(&format!("station {name} added at {wheel} (copy of {:#x}) ok {ok}", template.1));
-        Some(Radio { manager, station, index: wheel, moved, count, wheel })
+            && write(manager + CHANGED, &[1]);
+        vicehook::log(&format!("station {name} added at {wheel} as {station:#x}, a copy of {template:#x} ({} tracks, {} speech refs), ok {ok}", u32_at(&settings, TRACK_COUNT), u32_at(&settings, SPEECH_COUNT)));
+        Some(Radio { manager, station, moved, count, wheel })
     }
 
     pub fn remove(&self) {
@@ -235,36 +269,58 @@ impl Radio {
         if read_u64(base + RADIO) != Some(self.manager) || read_u64(self.manager + LIST + u64::from(self.wheel) * 8) != Some(self.station) {
             return;
         }
+        if current_station() == self.station {
+            vicehook::log("station playing at unload: kept for the next load");
+            return;
+        }
         let ok = write(self.manager + WHEEL, &self.wheel.to_le_bytes())
             && write(self.manager + LIST + u64::from(self.wheel) * 8, &self.moved.to_le_bytes())
             && write(self.manager + COUNT, &self.count.to_le_bytes())
             && write(self.manager + LIST + u64::from(self.count) * 8, &0u64.to_le_bytes())
-            && write(self.manager + CHANGED, &1u32.to_le_bytes());
+            && write(self.manager + CHANGED, &[1]);
         vicehook::log(&format!("station removed ok {ok}"));
     }
 }
 
-fn template(station: u64) -> Option<(([u8; STATION_SIZE], u64), [u8; SETTINGS_SIZE])> {
-    let mut object = [0u8; STATION_SIZE];
-    if !read(station, &mut object) {
-        return None;
+impl Radio {
+    fn adopt(manager: u64, list: &[u64], count: u32, wheel: u32, hash: u32) -> Option<Radio> {
+        let station = list[wheel as usize - 1];
+        let settings = read_u64(station + SETTINGS as u64)?;
+        if read_u32(settings + NAME as u64)? != hash {
+            return None;
+        }
+        Some(Radio { manager, station, moved: list[count as usize - 1], count: count - 1, wheel: wheel - 1 })
     }
-    let at = |k: usize| u64::from_le_bytes(object[k..k + 8].try_into().unwrap_or_default());
-    if at(0) != station || at(0x18) != station + 0x20 {
-        return None;
-    }
-    let mut settings = [0u8; SETTINGS_SIZE];
-    if !read(at(SETTINGS as usize), &mut settings) {
-        return None;
-    }
-    Some(((object, station), settings))
 }
 
-fn fresh(object: &mut [u8; STATION_SIZE], station: u64) {
-    object[0..8].copy_from_slice(&station.to_le_bytes());
-    object[0x18..0x20].copy_from_slice(&(station + 0x20).to_le_bytes());
-    object[ITEM_COUNT as usize..ITEM_COUNT as usize + 4].fill(0);
-    object[ITEMS as usize..ITEMS as usize + 0x100].fill(0);
+fn station_object(station: u64) -> Option<[u8; STATION_SIZE]> {
+    let mut object = [0u8; STATION_SIZE];
+    if station == 0 || !read(station, &mut object) {
+        return None;
+    }
+    SELF.iter().all(|(at, to)| u64_at(&object, *at) == station + *to as u64).then_some(object)
+}
+
+fn is_fresh(object: &[u8; STATION_SIZE]) -> bool {
+    u64_at(object, HISTORY) == 0 && u64_at(object, POSITION) == NO_POSITION
+}
+
+fn settings_record(at: u64) -> Option<Vec<u8>> {
+    let mut data = vec![0u8; SETTINGS_MAX];
+    if at == 0 || !read(at, &mut data) {
+        return None;
+    }
+    let length = (12..SETTINGS_MAX - 5).find(|k| data[*k] == 0x10 && data[k + 2] == 0xa0 && data[k + 3] == 0xaa && data[k + 4] == 0xaa).unwrap_or(SETTINGS_MAX);
+    data.truncate(length);
+    Some(data)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    bytes.get(at..at + 8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
 }
 
 extern "system" fn apu_detour(handle: *mut c_void, command: *mut u8, total: *mut u32) -> i32 {
@@ -409,9 +465,9 @@ fn hook_queue(wrapper: u64) {
 }
 
 fn items(station: u64) -> Vec<u64> {
-    let count = read_u32(station + ITEM_COUNT).unwrap_or(0).min(64) as usize;
+    let count = read_u32(station + ITEM_COUNT as u64).unwrap_or(0).min(64) as usize;
     let mut list = vec![0u64; count];
-    if station == 0 || !read(station + ITEMS, &mut list) {
+    if station == 0 || !read(station + ITEMS as u64, &mut list) {
         return Vec::new();
     }
     list
@@ -428,13 +484,6 @@ fn in_track(start: (u64, u64), read: (u64, u64)) -> bool {
     let (file, header) = start;
     let (other, offset) = read;
     file == other && offset > header && offset - header < TRACK_SPAN && (offset - header) % BLOCK_SIZE < u64::from(HEADER_SIZE)
-}
-
-fn station_at(manager: u64, index: u32) -> u64 {
-    if index > 255 {
-        return 0;
-    }
-    read_u64(manager + LIST + u64::from(index) * 8).unwrap_or(0)
 }
 
 fn inline(at: u64, prologue: &[u8], detour: u64) -> Option<u64> {

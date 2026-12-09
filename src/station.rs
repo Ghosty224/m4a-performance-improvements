@@ -55,14 +55,18 @@ pub struct Station {
     skip: AtomicI32,
     stop: AtomicBool,
     fed: AtomicBool,
+    finished: AtomicBool,
 }
 
 impl Station {
     pub fn start(paths: Vec<PathBuf>) -> Arc<Station> {
-        let station = Arc::new(Station { timeline: Mutex::new(Timeline::default()), epoch: Instant::now(), skip: AtomicI32::new(0), stop: AtomicBool::new(false), fed: AtomicBool::new(false) });
+        let station = Arc::new(Station { timeline: Mutex::new(Timeline::default()), epoch: Instant::now(), skip: AtomicI32::new(0), stop: AtomicBool::new(false), fed: AtomicBool::new(false), finished: AtomicBool::new(false) });
         let worker = Arc::clone(&station);
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0) ^ std::process::id() as u64;
-        std::thread::spawn(move || worker.run(Playlist::new(paths, seed)));
+        std::thread::spawn(move || {
+            worker.run(Playlist::new(paths, seed));
+            worker.finished.store(true, Ordering::SeqCst);
+        });
         station
     }
 
@@ -76,6 +80,13 @@ impl Station {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        for _ in 0..200 {
+            if self.finished.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     pub fn now_playing(&self) -> Option<Song> {
@@ -196,7 +207,7 @@ impl Station {
             }
             let live = self.live();
             if first + written > live + AHEAD {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
             let Some(chunk) = decoder.next() else {

@@ -5,9 +5,6 @@ struct Api {
     script_register: unsafe extern "C" fn(*mut c_void, extern "C" fn()),
     script_unregister: unsafe extern "C" fn(*mut c_void),
     script_wait: unsafe extern "C" fn(u32),
-    native_init: unsafe extern "C" fn(u64),
-    native_push64: unsafe extern "C" fn(u64),
-    native_call: unsafe extern "C" fn() -> *const u64,
     get_game_base: Option<unsafe extern "C" fn() -> *mut c_void>,
     log_line: unsafe extern "C" fn(*const c_char),
     show_notification: Option<unsafe extern "C" fn(*const c_char)>,
@@ -55,23 +52,6 @@ pub fn wait(ms: u32) {
     unsafe { (api.script_wait)(ms) };
 }
 
-pub fn call(id: u64, args: &[u64]) -> [u64; 2] {
-    let Some(api) = api() else {
-        return [0; 2];
-    };
-    unsafe {
-        (api.native_init)(id);
-        for &cell in args {
-            (api.native_push64)(cell);
-        }
-        let ret = (api.native_call)();
-        if ret.is_null() {
-            return [0; 2];
-        }
-        [*ret, *ret.add(1)]
-    }
-}
-
 pub fn game_base() -> Option<u64> {
     let base = unsafe { api()?.get_game_base?() } as u64;
     (base != 0).then_some(base)
@@ -111,9 +91,6 @@ fn resolve() -> Option<Api> {
             script_register: cast(find("scriptRegister")?),
             script_unregister: cast(find("scriptUnregister")?),
             script_wait: cast(find("scriptWait")?),
-            native_init: cast(find("nativeInit")?),
-            native_push64: cast(find("nativePush64")?),
-            native_call: cast(find("nativeCall")?),
             get_game_base: find("getGameBase").map(|a| cast(a)),
             log_line: cast(find("logLine")?),
             show_notification: find("showNotification").map(|a| cast(a)),

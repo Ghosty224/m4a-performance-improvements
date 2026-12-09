@@ -93,7 +93,7 @@ extern "C" fn script_main() {
             continue;
         };
         let blocks = larp::follow(ours.station);
-        let tuned = larp::player_station() == ours.index;
+        let tuned = larp::current_station() == ours.station;
         let keys = std::mem::take(&mut *KEYS.lock().unwrap_or_else(|e| e.into_inner()));
         if tuned && !station.fed() {
             for key in keys {
