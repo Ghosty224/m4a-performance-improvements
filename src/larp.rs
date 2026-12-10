@@ -14,7 +14,7 @@ pub struct Radio {
 type Detour = extern "system" fn(u64, u64, u64, u64) -> u64;
 type TextureFind = extern "system" fn(u64) -> u64;
 type PoolLoad = extern "system" fn(*const c_char) -> u8;
-type DeckUpdate = extern "system" fn(u64) -> i32;
+type DeckCall = extern "system" fn(u64) -> i32;
 type AddDeck = extern "system" fn(u64, *mut Request) -> u64;
 type Attach = extern "system" fn(u64, u64, u32, u32) -> u8;
 type Allocate = extern "system" fn(u64, u64) -> u64;
@@ -79,6 +79,7 @@ const DECK_ADD: u64 = 0x0245_E150;
 const DECK_REQUEST: u64 = 0x009B_2EC0;
 const DECK_VTABLE: u64 = 0x061D_A120;
 const DECK_VTABLE_SIZE: usize = 0xd8;
+const DECK_PREPARE: usize = 7;
 const DECK_UPDATE: usize = 11;
 const DECK_TITLE_ROOM: u64 = 0xb8;
 const DECK_TITLES: u64 = 0xc0;
@@ -266,6 +267,7 @@ impl Radio {
         if read_u64(deck) != Some(base + DECK_VTABLE) || !read(base + DECK_VTABLE, &mut table) {
             return;
         }
+        table[DECK_PREPARE] = deck_prepare as *const () as u64;
         table[DECK_UPDATE] = deck_update as *const () as u64;
         let bytes: Vec<u8> = table.iter().flat_map(|f| f.to_le_bytes()).collect();
         let ok = write(ours, &bytes) && write(deck, &ours.to_le_bytes());
@@ -516,14 +518,22 @@ fn build_ring(memory: u64) {
     build(ring, memory + DATA_AT, RING_SIZE, 1, 1);
 }
 
+extern "system" fn deck_prepare(deck: u64) -> i32 {
+    deck_call(deck, DECK_PREPARE)
+}
+
 extern "system" fn deck_update(deck: u64) -> i32 {
+    deck_call(deck, DECK_UPDATE)
+}
+
+fn deck_call(deck: u64, slot: usize) -> i32 {
     INFLIGHT.fetch_add(1, Ordering::SeqCst);
     let base = BASE.load(Ordering::Relaxed);
-    let original = read_u64(base + DECK_VTABLE + DECK_UPDATE as u64 * 8).unwrap_or(0);
+    let original = read_u64(base + DECK_VTABLE + slot as u64 * 8).unwrap_or(0);
     let mut result = 0;
     if original != 0 {
-        let update: DeckUpdate = unsafe { std::mem::transmute(original) };
-        result = update(deck);
+        let call: DeckCall = unsafe { std::mem::transmute(original) };
+        result = call(deck);
         stream(deck);
     }
     INFLIGHT.fetch_sub(1, Ordering::SeqCst);
@@ -551,9 +561,9 @@ fn stream(deck: u64) {
             let attach: Attach = unsafe { std::mem::transmute(base + SOUND_ATTACH) };
             STREAM.fetch_add(1, Ordering::Relaxed);
             clear(ring);
-            feed(ring);
             let sides = set_sides(sound, bucket);
             let attached = attach(sound, ring, 2, RATE);
+            feed(ring);
             vicehook::log(&format!("sound {} attached {}, sides set {sides}", SOUND.fetch_add(1, Ordering::Relaxed) + 1, attached != 0));
         }
         Some(current) if current == ring => feed(ring),
