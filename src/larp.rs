@@ -21,6 +21,7 @@ type Allocate = extern "system" fn(u64, u64) -> u64;
 type Build = extern "system" fn(u64, u64, u32, u8, u32);
 type Manager = extern "system" fn(u32) -> u64;
 type Record = extern "system" fn(u64, u32, u32) -> u64;
+type SourceOf = extern "system" fn(u16) -> u64;
 type SoundSlot = extern "system" fn(u8, u16) -> u64;
 type Single = extern "system" fn(u64) -> u64;
 
@@ -110,6 +111,10 @@ const SOUND_ATTACH: u64 = 0x01AD_06B0;
 const SOUND_RECORD: u64 = 0x18;
 const SOUND_BUCKET: u64 = 0x7e;
 const SOUND_INDEX: u64 = 0x110;
+const SOUND_SOURCE: u64 = 0x108;
+const SOURCE_OF: u64 = 0x04DA_95F0;
+const SOURCE_RING: u64 = 0x50;
+const SOURCE_OFFSET: u64 = 0x7d;
 const SOUND_CHILDREN: u64 = 0xb4;
 const SOUND_SIZE: u64 = 0x260;
 const VOICE_SIDE: u64 = 0x1f8;
@@ -132,7 +137,7 @@ const RING_STEP: u32 = 1024;
 const RATE: u32 = 48_000;
 const FRAME: u32 = 4;
 
-const KNOWN: [(u64, [u8; 8]); 16] = [
+const KNOWN: [(u64, [u8; 8]); 17] = [
     (STATION_CONSTRUCT, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
     (STATION_INIT, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
     (DECK_ADD, [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83]),
@@ -143,6 +148,7 @@ const KNOWN: [(u64, [u8; 8]); 16] = [
     (SOUND_OF, [0x44, 0x0f, 0xb6, 0x41, 0x06, 0x44, 0x89, 0xc2]),
     (SOUND_SLOT, [0x0f, 0xb6, 0xc9, 0x0f, 0xb7, 0xc2, 0x48, 0x8b]),
     (SOUND_ATTACH, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
+    (SOURCE_OF, [0x66, 0x83, 0xf9, 0xff, 0x74, 0x08, 0x0f, 0xbf]),
     (ALLOCATE, [0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x48, 0x89]),
     (LOCK, [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53]),
     (UNLOCK, [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a]),
@@ -566,8 +572,22 @@ fn stream(deck: u64) {
             feed(ring);
             vicehook::log(&format!("sound {} attached {}, sides set {sides}", SOUND.fetch_add(1, Ordering::Relaxed) + 1, attached != 0));
         }
-        Some(current) if current == ring => feed(ring),
+        Some(current) if current == ring => {
+            fill_whole_blocks(sound, ring);
+            feed(ring);
+        }
         _ => {}
+    }
+}
+
+fn fill_whole_blocks(sound: u64, ring: u64) {
+    let find: SourceOf = unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + SOURCE_OF) };
+    let source = read_u32(sound + SOUND_SOURCE).map_or(0, |id| find(id as u16));
+    if source == 0 || read_u64(source + SOURCE_RING) != Some(ring) {
+        return;
+    }
+    if read_u32(source + SOURCE_OFFSET).is_some_and(|offset| offset as u8 != 0) {
+        write(source + SOURCE_OFFSET, &[0]);
     }
 }
 
