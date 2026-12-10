@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use station::{Playlist, Song, Station};
 
@@ -25,7 +26,7 @@ const VERSION: u32 = 1;
 const TEXT: usize = 128;
 const NAME: &str = "VICERADIO";
 const CONFIG_FILE: &str = "viceradio.ini";
-const TICK_MS: u32 = 100;
+const EVERY: Duration = Duration::from_secs(5);
 const SOURCE_LIBRARY: u32 = 0;
 const SOURCE_FED: u32 = 1;
 const DLL_PROCESS_DETACH: u32 = 0;
@@ -78,15 +79,16 @@ extern "C" fn script_main() {
         return;
     }
     let mut song = 0;
-    let mut tick = 0u32;
+    let mut last_try: Option<Instant> = None;
+    let mut last_log = Instant::now();
     while !SHUTDOWN.load(Ordering::SeqCst) {
-        vicehook::wait(TICK_MS);
+        vicehook::wait(0);
         larp::tick();
-        tick += 1;
         let Ok(mut radio) = RADIO.lock() else {
             continue;
         };
-        if radio.is_none() && tick % 50 == 1 {
+        if radio.is_none() && last_try.is_none_or(|at| at.elapsed() >= EVERY) {
+            last_try = Some(Instant::now());
             *radio = larp::Radio::add(NAME);
         }
         let Some(ours) = radio.as_ref() else {
@@ -112,7 +114,8 @@ extern "C" fn script_main() {
                 vicehook::notify(&describe(now));
             }
         }
-        if tick % 50 == 0 {
+        if last_log.elapsed() >= EVERY {
+            last_log = Instant::now();
             vicehook::log(&format!("tuned {tuned}, {blocks} blocks followed, {} outputs replaced, playing {}", larp::replaced(), playing.as_ref().map(describe).unwrap_or_default()));
             if tuned && blocks == 0 {
                 vicehook::log(&larp::describe(ours.station));

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::vicehook;
 
@@ -83,13 +84,14 @@ const DEINTERLEAVED_OUTPUT: u32 = 4;
 const STREAMS: usize = 256;
 const MAX_OUTPUT: usize = 0x8000;
 const SENTINEL: u32 = 0x7FC0_DEAD;
-const FRESH_FOR: u32 = 3;
-const STARTS_KEPT_FOR: u32 = 50;
+const FRESH_FOR: u32 = 300;
+const STARTS_KEPT_FOR: u32 = 5000;
 
 static BASE: AtomicU64 = AtomicU64::new(0);
 static FILL: AtomicUsize = AtomicUsize::new(0);
 static INFLIGHT: AtomicU32 = AtomicU32::new(0);
 static TICK: AtomicU32 = AtomicU32::new(1);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
 static APU_ORIGINAL: AtomicU64 = AtomicU64::new(0);
 static STORAGE_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
 static VOICE_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
@@ -104,7 +106,7 @@ static REPLACED: AtomicU32 = AtomicU32::new(0);
 static FIRST: OnceLock<()> = OnceLock::new();
 static READS: Mutex<Option<HashMap<u64, Read>>> = Mutex::new(None);
 static RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static STARTS: Mutex<Vec<(Read, u32)>> = Mutex::new(Vec::new());
+static STARTS: Mutex<Vec<(u64, Read, u32)>> = Mutex::new(Vec::new());
 
 pub fn install(base: u64, fill: Fill) -> bool {
     BASE.store(base, Ordering::SeqCst);
@@ -141,7 +143,8 @@ pub fn install(base: u64, fill: Fill) -> bool {
 }
 
 pub fn tick() {
-    TICK.fetch_add(1, Ordering::SeqCst);
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    TICK.store(epoch.elapsed().as_millis() as u32 + 1, Ordering::SeqCst);
     let wrapper = WRAPPER.swap(0, Ordering::SeqCst);
     if wrapper != 0 && QUEUE_SLOT.load(Ordering::SeqCst) == 0 {
         hook_queue(wrapper);
@@ -149,19 +152,27 @@ pub fn tick() {
 }
 
 pub fn follow(station: u64) -> usize {
-    let Some(reads) = READS.lock().ok().and_then(|r| r.clone()) else {
+    let Ok(guard) = READS.lock() else {
+        return 0;
+    };
+    let Some(reads) = guard.as_ref() else {
         return 0;
     };
     let tick = TICK.load(Ordering::SeqCst);
-    let seen: Vec<Read> = items(station).into_iter().filter_map(header_of).filter_map(|h| reads.get(&h).copied()).collect();
     let Ok(mut kept) = STARTS.lock() else {
         return 0;
     };
-    kept.retain(|(start, at)| !seen.contains(start) && at + STARTS_KEPT_FOR >= tick);
-    kept.extend(seen.into_iter().map(|start| (start, tick)));
-    let starts: Vec<Read> = kept.iter().map(|(start, _)| *start).collect();
+    let seen: Vec<(u64, Read)> = items(station)
+        .into_iter()
+        .filter_map(header_of)
+        .filter_map(|h| reads.get(&h).copied().or_else(|| kept.iter().find(|k| k.0 == h).map(|k| k.1)).map(|start| (h, start)))
+        .collect();
+    kept.retain(|(h, _, at)| !seen.iter().any(|s| s.0 == *h) && at + STARTS_KEPT_FOR >= tick);
+    kept.extend(seen.into_iter().map(|(h, start)| (h, start, tick)));
+    let starts: Vec<Read> = kept.iter().map(|k| k.1).collect();
     drop(kept);
     let ranges: Vec<(u64, u64)> = reads.iter().filter(|(_, read)| starts.iter().any(|start| in_track(*start, **read))).map(|(dest, _)| (*dest, dest + BLOCK_SIZE)).collect();
+    drop(guard);
     let found = ranges.len();
     if let Ok(mut r) = RANGES.lock() {
         *r = ranges;
