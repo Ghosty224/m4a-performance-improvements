@@ -43,12 +43,13 @@ pub fn wake() {
 }
 
 fn decode(station: &Station, open: &mut HashMap<u32, Open>) -> bool {
-    let Some((at, slot)) = station.state().next_to_decode(now()) else {
+    let live = now();
+    let Some((at, slot)) = station.state().next_to_decode(live) else {
         return false;
     };
     let samples = next_samples(station, open, at, slot);
     let mut state = station.state();
-    if state.next_to_decode(now()) != Some((at, slot)) {
+    if state.next_to_decode(live) != Some((at, slot)) {
         return true;
     }
     let Some(mut samples) = samples else {
