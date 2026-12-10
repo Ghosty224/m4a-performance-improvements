@@ -50,6 +50,7 @@ pub fn tune_in(hash: u32) -> bool {
     let mut asked = Aligned([0u64; 8]);
     let body = body(&vehicle);
     if body == 0 || find(body, &mut emitter.0) == 0 {
+        vicehook::log(&format!("no radio found in the car: body {body:x}"));
         return false;
     }
     priority(&mut level, BY_SCRIPT, 1);
