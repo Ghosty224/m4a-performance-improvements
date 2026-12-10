@@ -65,6 +65,7 @@ const DECK_REQUEST_INIT: u64 = 0x009B_2EC0;
 const DECK_TITLE_COUNT: u64 = 0xb8;
 const DECK_TITLES: u64 = 0xc0;
 const TITLE_ID: u64 = 0x4;
+const DECK_START: u64 = 0x80;
 const DECK_LENGTH: u64 = 0x350;
 const ENDLESS: f64 = 1_000_000.0;
 const REQUEST_CATEGORY: usize = 2;
@@ -196,7 +197,7 @@ pub fn station_of(hash: u32) -> Option<u64> {
 
 fn refresh(station: u64, hash: u32) -> Option<u64> {
     let track = track_record(hash)?;
-    (write_all(station + block::TRACK, &track) && sound::take_over(station)).then_some(station)
+    (write_all(station + block::TRACK, &track) && start_now(station) && sound::take_over(station)).then_some(station)
 }
 
 fn build(games: &[u64], hash: u32, timer: Option<u16>) -> Option<u64> {
@@ -247,10 +248,16 @@ fn add_deck(station: u64) -> bool {
         return false;
     }
     write(deck + DECK_LENGTH, ENDLESS)
+        && start_now(station)
         && write(deck + DECK_TITLES, station + block::TITLES)
         && write_all(deck + DECK_TITLE_COUNT, &[1u32, 1])
         && write(station + STATION_DECKS, deck)
         && write(station + STATION_DECK_COUNT, 1u32)
+}
+
+fn start_now(station: u64) -> bool {
+    let start = station + block::DECK + DECK_START;
+    read::<f64>(start).is_some_and(|at| at >= 0.0) || write(start, 0.0f64)
 }
 
 fn track_record(hash: u32) -> Option<Vec<u8>> {
