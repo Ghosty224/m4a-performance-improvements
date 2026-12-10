@@ -27,6 +27,7 @@ const TEXT: usize = 128;
 const NAME: &str = "VICERADIO";
 const TITLE: &str = "ViceRadio";
 const CONFIG_FILE: &str = "viceradio.ini";
+const LOGO_FILE: &str = "viceradio.ttpf";
 const EVERY: Duration = Duration::from_secs(5);
 const SOURCE_LIBRARY: u32 = 0;
 const SOURCE_FED: u32 = 1;
@@ -79,6 +80,7 @@ extern "C" fn script_main() {
     if !larp::install(base, fill) {
         return;
     }
+    let logo_file = plugin_dir().map(|d| d.join(LOGO_FILE)).unwrap_or_default();
     let mut song = 0;
     let mut last_try: Option<Instant> = None;
     let mut last_log = Instant::now();
@@ -118,7 +120,8 @@ extern "C" fn script_main() {
         }
         if last_log.elapsed() >= EVERY {
             last_log = Instant::now();
-            vicehook::log(&format!("tuned {tuned}, {blocks} blocks followed, {} outputs replaced, playing {}", larp::replaced(), playing.as_ref().map(describe).unwrap_or_default()));
+            let logo = ours.show_logo(&logo_file);
+            vicehook::log(&format!("tuned {tuned}, logo {logo}, {blocks} blocks followed, {} outputs replaced, playing {}", larp::replaced(), playing.as_ref().map(describe).unwrap_or_default()));
             if tuned && blocks == 0 {
                 vicehook::log(&larp::describe(ours.station));
             }

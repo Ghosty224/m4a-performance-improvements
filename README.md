@@ -9,7 +9,8 @@ A ViceHook plugin for GTA VI in LarpCity that adds a radio station to the wheel 
 
 ## Install
 
-Copy `viceradio.asi` into `%LOCALAPPDATA%\CNF-Larp-Community\mods`, with a `viceradio.ini` next to it:
+Copy `viceradio.asi` and `viceradio.ttpf` (the station's logo) into `%LOCALAPPDATA%\CNF-Larp-Community\mods`, with a
+`viceradio.ini` next to them:
 
 ```ini
 folder = F:\Music
@@ -29,6 +30,15 @@ cargo build --release --locked
 ```
 
 The plugin is `target\release\viceradio.dll`, installed as `viceradio.asi`.
+
+The logo is `assets\viceradio.ttpf`, a texture pool in the game's own format that the game loads itself. To change it,
+edit `assets\logo.svg`, export it as a 256x256 `assets\logo.png`, and run:
+
+```
+python tools\logo_pool.py radio_viceradio assets\logo.png assets\viceradio.ttpf
+```
+
+Without the file the station works, with no logo on the wheel.
 
 ## ViceTwice interface
 

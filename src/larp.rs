@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -17,6 +18,8 @@ type Read = (u64, u64, u64);
 type ApuEnqueue = extern "system" fn(*mut c_void, *mut u8, *mut u32) -> i32;
 type QueueEnqueue = extern "system" fn(u64, u64) -> u64;
 type Detour = extern "system" fn(u64, u64, u64, u64) -> u64;
+type TextureFind = extern "system" fn(u64) -> u64;
+type PoolLoad = extern "system" fn(*const c_char) -> u8;
 type StorageHelper = extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
 const RADIO: u64 = 0x0AB5_CDF8;
@@ -41,9 +44,17 @@ const CURRENT_ITEM: u64 = 0x0510_3000;
 const TRACK_TEXT_ID: u64 = 0x0246_2C30;
 const TRACK_TEXT_PROLOGUE: [u8; 17] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xce, 0xff, 0x90, 0x88, 0x00, 0x00, 0x00];
 const OUR_TEXT_ID: u32 = 1_986_622_309;
+const TEXTURE_FIND: u64 = 0x04F6_6AC0;
+const TEXTURE_FIND_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x80, 0x3d];
+const POOL_LOAD: u64 = 0x03BD_D340;
+const POOL_LOAD_PROLOGUE: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x88, 0x02, 0x00, 0x00];
+const POOL_DEVICE: u64 = 0x09C3_E068;
+const POOL_PATH_MAX: usize = 0xFB;
+const LOGO: u64 = 0x1566_9CF8_9FA5_E33D;
 const INFO: u64 = 0x8;
 const INFO_COUNT: u64 = 0x10;
 const INFO_ENTRY: usize = 0x18;
+const INFO_LOGO: u64 = 0x8;
 const LIST: u64 = 0x40;
 const COUNT: u64 = 0x840;
 const WHEEL: u64 = 0x964;
@@ -305,6 +316,19 @@ impl Radio {
         Some(Radio { manager, station })
     }
 
+    pub fn show_logo(&self, pool: &Path) -> bool {
+        let Some(entry) = settings_hash(self.station).and_then(|hash| info_entry(self.manager, hash)) else {
+            return false;
+        };
+        if !load_texture(LOGO, pool) {
+            return false;
+        }
+        if read_u64(entry + INFO_LOGO) == Some(LOGO) {
+            return true;
+        }
+        write(entry + INFO_LOGO, &LOGO.to_le_bytes()) && write(self.manager + CHANGED, &[1])
+    }
+
     pub fn remove(&self) {
         let base = BASE.load(Ordering::SeqCst);
         if read_u64(base + RADIO) != Some(self.manager) {
@@ -352,8 +376,8 @@ fn add_info(manager: u64, hash: u32) -> bool {
         return false;
     }
     let label = name_hash(&format!("{OUR_TEXT_ID}N"));
-    if let Some(at) = entries.chunks(INFO_ENTRY).position(|e| u32_at(e, 0) == hash) {
-        return write(table + (at * INFO_ENTRY) as u64 + 4, &label.to_le_bytes());
+    if let Some(entry) = info_entry(manager, hash) {
+        return write(entry + 4, &label.to_le_bytes());
     }
     let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), entries.len() + INFO_ENTRY, 0x3000, 0x04) } as u64;
     if memory == 0 {
@@ -365,6 +389,32 @@ fn add_info(manager: u64, hash: u32) -> bool {
     entries.extend_from_slice(&ours);
     let size = (count + 1) as u16;
     write(memory, &entries) && write(manager + INFO, &memory.to_le_bytes()) && write(manager + INFO_COUNT, &[size.to_le_bytes(), size.to_le_bytes()].concat())
+}
+
+fn info_entry(manager: u64, hash: u32) -> Option<u64> {
+    let table = read_u64(manager + INFO).filter(|t| *t != 0)?;
+    let count = read_u32(manager + INFO_COUNT)? & 0xffff;
+    (0..u64::from(count)).map(|at| table + at * INFO_ENTRY as u64).find(|entry| read_u32(*entry) == Some(hash))
+}
+
+fn load_texture(key: u64, pool: &Path) -> bool {
+    let base = BASE.load(Ordering::SeqCst);
+    if !matches(base + TEXTURE_FIND, &TEXTURE_FIND_PROLOGUE) || !matches(base + POOL_LOAD, &POOL_LOAD_PROLOGUE) {
+        return false;
+    }
+    let find: TextureFind = unsafe { std::mem::transmute(base + TEXTURE_FIND) };
+    if find(key) != 0 {
+        return true;
+    }
+    let path = pool.to_str().filter(|p| p.len() < POOL_PATH_MAX && pool.is_file()).and_then(|p| CString::new(p).ok());
+    let (Some(path), Some(1..)) = (path, read_u64(base + POOL_DEVICE)) else {
+        return false;
+    };
+    let load: PoolLoad = unsafe { std::mem::transmute(base + POOL_LOAD) };
+    let loaded = load(path.as_ptr());
+    let found = find(key) != 0;
+    vicehook::log(&format!("texture pool {} loaded {}, logo found {found}", pool.display(), loaded != 0));
+    found
 }
 
 fn withdraw_info(manager: u64, hash: u32) {
@@ -686,8 +736,7 @@ fn in_track(start: Read, read: Read) -> bool {
 }
 
 fn inline(at: u64, prologue: &[u8], detour: u64, slot: &AtomicU64) -> bool {
-    let mut found = vec![0u8; prologue.len()];
-    if !read(at, &mut found) || found != prologue {
+    if !matches(at, prologue) {
         return false;
     }
     let trampoline = unsafe { VirtualAlloc(std::ptr::null_mut(), 64, 0x3000, 0x40) } as u64;
@@ -705,6 +754,11 @@ fn inline(at: u64, prologue: &[u8], detour: u64, slot: &AtomicU64) -> bool {
         return false;
     }
     true
+}
+
+fn matches(at: u64, code: &[u8]) -> bool {
+    let mut found = vec![0u8; code.len()];
+    read(at, &mut found) && found == code
 }
 
 fn restore(at: u64, prologue: &[u8]) {
