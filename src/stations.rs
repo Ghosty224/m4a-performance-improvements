@@ -222,34 +222,39 @@ fn load(library: &mut Library, memory: &Memory, stop: &AtomicBool) {
     }
     keep_config(config.clone());
     let before = mine();
+    let entries: Vec<&Entry> = config.stations.iter().take(MAX).collect();
     let mut stations = Vec::new();
-    for entry in config.stations.iter().take(MAX) {
+    for entry in &entries {
         let station = before.iter().find(|station| station.name() == entry.name).cloned();
         let station = station.unwrap_or_else(|| Arc::new(Station::new(larp::name_hash(&format!("{}{}", memory.player, entry.name)), true, &entry.name)));
-        fill(&station, entry, library, memory, stop);
+        set_logo(&station, entry);
+        if station.state().songs.is_empty() {
+            set_songs(&station, entry, library.last_songs(&entry.folders), memory);
+        }
+        stations.push(station);
+    }
+    keep(stations.clone());
+    for (station, entry) in stations.iter().zip(&entries) {
+        let songs = library.songs(&entry.folders, stop);
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        stations.push(station);
-        if before.is_empty() {
-            keep(stations.clone());
-        }
+        set_songs(station, entry, songs, memory);
     }
     keep(stations);
     library.save(&folder::data().join(SONGS));
 }
 
-fn fill(station: &Station, entry: &Entry, library: &mut Library, memory: &Memory, stop: &AtomicBool) {
+fn set_logo(station: &Station, entry: &Entry) {
     let logo = logo::prepare(entry.logo.as_deref(), &folder::logos());
     if let Some(key) = logo {
         logo::make_pool(&folder::logos(), key);
     }
-    let songs = library.songs(&entry.folders, stop);
-    if stop.load(Ordering::SeqCst) {
-        return;
-    }
+    station.state().logo = logo;
+}
+
+fn set_songs(station: &Station, entry: &Entry, songs: Vec<library::Song>, memory: &Memory) {
     let mut state = station.state();
-    state.logo = logo;
     if *state.songs == songs {
         return;
     }

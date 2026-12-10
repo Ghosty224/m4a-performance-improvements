@@ -87,6 +87,12 @@ impl Library {
         }
     }
 
+    pub fn last_songs(&self, folders: &[PathBuf]) -> Vec<Song> {
+        let mut songs: Vec<Song> = self.known.values().map(|(_, song)| song).filter(|song| song.length != 0 && folders.iter().any(|folder| song.path.starts_with(folder))).cloned().collect();
+        songs.sort_by(|a, b| a.path.cmp(&b.path));
+        songs
+    }
+
     pub fn songs(&mut self, folders: &[PathBuf], stop: &AtomicBool) -> Vec<Song> {
         let stopped = || stop.load(Ordering::SeqCst);
         let (found, unreadable) = scan(folders, &stopped);
@@ -265,6 +271,15 @@ mod tests {
         let song = Song { path: "F:\\Music\\a.flac".into(), title: "A\tB".into(), artist: "C".into(), length: 7 };
         assert_eq!(from_line(to_line((1, 2), &song).trim_end_matches('\n')), Some(((1, 2), Song { title: "A B".into(), ..song })));
         assert_eq!(from_line("broken"), None);
+    }
+
+    #[test]
+    fn the_last_songs_of_a_station_are_the_playable_ones_in_its_folders_in_scan_order() {
+        let song = |path: &str, length| Song { path: path.into(), length, ..Song::default() };
+        let known = [song("F:\\Music\\b.mp3", 5), song("F:\\Other\\c.mp3", 5), song("F:\\Music\\x\\a.mp3", 5), song("F:\\Music\\d.mp3", 0), song("F:\\Musical\\e.mp3", 5)];
+        let library = Library { known: known.into_iter().map(|song| (song.path.clone(), ((0, 0), song))).collect(), changed: false };
+        let paths: Vec<PathBuf> = library.last_songs(&["F:\\Music".into()]).into_iter().map(|song| song.path).collect();
+        assert_eq!(paths, [PathBuf::from("F:\\Music\\b.mp3"), PathBuf::from("F:\\Music\\x\\a.mp3")]);
     }
 
     #[test]
