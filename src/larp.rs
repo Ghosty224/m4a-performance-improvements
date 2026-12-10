@@ -138,20 +138,17 @@ pub fn install(base: u64, fill: Fill) -> bool {
         vicehook::log("the audio decoder import is missing: nothing hooked");
         return false;
     };
-    let Some(storage) = inline(base + STORAGE_HELPER, &STORAGE_PROLOGUE, storage_detour as *const () as u64) else {
+    if !inline(base + STORAGE_HELPER, &STORAGE_PROLOGUE, storage_detour as *const () as u64, &STORAGE_TRAMPOLINE) {
         vicehook::log("the storage helper does not match this game build: nothing hooked");
         return false;
-    };
-    STORAGE_TRAMPOLINE.store(storage, Ordering::SeqCst);
-    let Some(voice) = inline(base + VOICE_UPDATE, &VOICE_PROLOGUE, voice_detour as *const () as u64) else {
+    }
+    if !inline(base + VOICE_UPDATE, &VOICE_PROLOGUE, voice_detour as *const () as u64, &VOICE_TRAMPOLINE) {
         vicehook::log("the voice update does not match this game build: nothing hooked");
         uninstall();
         return false;
-    };
-    VOICE_TRAMPOLINE.store(voice, Ordering::SeqCst);
-    match inline(base + TRACK_TEXT_ID, &TRACK_TEXT_PROLOGUE, track_text_detour as *const () as u64) {
-        Some(track) => TRACK_TRAMPOLINE.store(track, Ordering::SeqCst),
-        None => vicehook::log("the track text lookup does not match this game build: no song titles"),
+    }
+    if !inline(base + TRACK_TEXT_ID, &TRACK_TEXT_PROLOGUE, track_text_detour as *const () as u64, &TRACK_TRAMPOLINE) {
+        vicehook::log("the track text lookup does not match this game build: no song titles");
     }
     APU_ORIGINAL.store(apu, Ordering::SeqCst);
     if !put(base + IAT_APU_ENQUEUE, apu_detour as *const () as u64) {
@@ -341,8 +338,8 @@ impl Radio {
 }
 
 fn present(manager: u64, hash: u32, title: &str) {
+    let text = show_text(name_hash(&format!("{OUR_TEXT_ID}N")), title);
     let info = add_info(manager, hash);
-    let text = show_text(hash, title);
     vicehook::log(&format!("station info {info}, name {title:?} {text}"));
 }
 
@@ -354,8 +351,9 @@ fn add_info(manager: u64, hash: u32) -> bool {
     if table == 0 || !read(table, &mut entries) {
         return false;
     }
-    if entries.chunks(INFO_ENTRY).any(|e| u32_at(e, 0) == hash) {
-        return true;
+    let label = name_hash(&format!("{OUR_TEXT_ID}N"));
+    if let Some(at) = entries.chunks(INFO_ENTRY).position(|e| u32_at(e, 0) == hash) {
+        return write(table + (at * INFO_ENTRY) as u64 + 4, &label.to_le_bytes());
     }
     let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), entries.len() + INFO_ENTRY, 0x3000, 0x04) } as u64;
     if memory == 0 {
@@ -363,7 +361,7 @@ fn add_info(manager: u64, hash: u32) -> bool {
     }
     let mut ours = [0u8; INFO_ENTRY];
     ours[0..4].copy_from_slice(&hash.to_le_bytes());
-    ours[4..8].copy_from_slice(&hash.to_le_bytes());
+    ours[4..8].copy_from_slice(&label.to_le_bytes());
     entries.extend_from_slice(&ours);
     let size = (count + 1) as u16;
     write(memory, &entries) && write(manager + INFO, &memory.to_le_bytes()) && write(manager + INFO_COUNT, &[size.to_le_bytes(), size.to_le_bytes()].concat())
@@ -399,11 +397,10 @@ fn show_text(hash: u32, text: &str) -> bool {
         return true;
     }
     let base = BASE.load(Ordering::SeqCst);
-    let Some(trampoline) = inline(base + TEXT_FIND, &TEXT_PROLOGUE, text_detour as *const () as u64) else {
+    if !inline(base + TEXT_FIND, &TEXT_PROLOGUE, text_detour as *const () as u64, &TEXT_TRAMPOLINE) {
         vicehook::log("the text lookup does not match this game build: no station name");
         return false;
-    };
-    TEXT_TRAMPOLINE.store(trampoline, Ordering::SeqCst);
+    }
     true
 }
 
@@ -577,12 +574,16 @@ extern "system" fn track_text_detour(item: u64, a: u64, b: u64, c: u64) -> u64 {
 
 extern "system" fn text_detour(handle: u64, hash: u64, flag: u64, extra: u64) -> u64 {
     let hash = hash as u32;
-    if let Some((_, entry)) = TEXTS.iter().find(|(h, _)| hash != 0 && h.load(Ordering::Relaxed) == hash) {
-        return entry.load(Ordering::Relaxed);
-    }
+    let ours = TEXTS.iter().position(|(h, _)| hash != 0 && h.load(Ordering::Relaxed) == hash);
     INFLIGHT.fetch_add(1, Ordering::SeqCst);
     let trampoline: Detour = unsafe { std::mem::transmute(TEXT_TRAMPOLINE.load(Ordering::Relaxed) as usize) };
-    let r = trampoline(handle, u64::from(hash), flag, extra);
+    let r = match ours {
+        Some(at) => {
+            trampoline(handle, u64::from(TEXT_SAMPLE), 1, extra);
+            TEXTS[at].1.load(Ordering::Relaxed)
+        }
+        None => trampoline(handle, u64::from(hash), flag, extra),
+    };
     INFLIGHT.fetch_sub(1, Ordering::SeqCst);
     r
 }
@@ -684,21 +685,26 @@ fn in_track(start: Read, read: Read) -> bool {
     file == other && size <= BLOCK_SIZE && offset > header && offset - header < TRACK_SPAN && (offset - header) % BLOCK_SIZE < header_size.max(MIN_HEADER)
 }
 
-fn inline(at: u64, prologue: &[u8], detour: u64) -> Option<u64> {
+fn inline(at: u64, prologue: &[u8], detour: u64, slot: &AtomicU64) -> bool {
     let mut found = vec![0u8; prologue.len()];
     if !read(at, &mut found) || found != prologue {
-        return None;
+        return false;
     }
     let trampoline = unsafe { VirtualAlloc(std::ptr::null_mut(), 64, 0x3000, 0x40) } as u64;
     if trampoline == 0 {
-        return None;
+        return false;
     }
     let mut code = prologue.to_vec();
     code.extend_from_slice(&jump(at + prologue.len() as u64));
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), trampoline as *mut u8, code.len()) };
     let mut patch = jump(detour).to_vec();
     patch.resize(prologue.len(), 0x90);
-    patch_code(at, &patch).then_some(trampoline)
+    slot.store(trampoline, Ordering::SeqCst);
+    if !patch_code(at, &patch) {
+        slot.store(0, Ordering::SeqCst);
+        return false;
+    }
+    true
 }
 
 fn restore(at: u64, prologue: &[u8]) {
