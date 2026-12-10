@@ -34,7 +34,6 @@ $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"')
 $zip = "$out\viceradio-$version.zip"
 New-Item -ItemType Directory -Force $package | Out-Null
 Copy-Item $dll "$package\viceradio.asi" -Force
-Copy-Item "$root\assets\viceradio.ttpf" $package -Force
 Compress-Archive -Path "$package\*" -DestinationPath $zip -Force
 Write-Host "Packaged $zip"
 

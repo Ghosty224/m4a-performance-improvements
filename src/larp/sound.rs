@@ -1,11 +1,15 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::Signature;
-use super::memory::{function, game, image, read, read_all, write, write_all};
+use super::memory::{function, game, image, peek, read, read_all, write, write_all};
+use super::{Signature, block, text};
 use crate::vicehook;
 
-pub type Fill = fn(u32, &mut [i16]);
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub ready: fn(u32) -> bool,
+    pub fill: fn(u32, u32, &mut [i16]),
+}
 
 type DeckCall = extern "system" fn(u64) -> i32;
 type Single = extern "system" fn(u64) -> u64;
@@ -20,15 +24,11 @@ type RingBuild = extern "system" fn(u64, u64, u32, u8, u32);
 struct Setup([u8; 0x400]);
 
 pub const OUTSIDE_AUDIO: u32 = 0xE32D_8E20;
-pub const BLOCK: usize = BLOCK_SAMPLES as usize + RING_SIZE as usize;
+pub const BLOCK: usize = block::SAMPLES as usize + RING_SIZE as usize;
 
 const OUTSIDE_AUDIO_GAIN: f32 = 10.0;
 const CHANNELS: u32 = 2;
 const RATE: u32 = 48_000;
-
-const BLOCK_VTABLE: u64 = 0xa00;
-const BLOCK_RING: u64 = 0xf00;
-const BLOCK_SAMPLES: u64 = 0x1000;
 
 const MANAGER: u64 = 0x0AB5_CDF8;
 const MANAGER_SOUNDS: u64 = 0xb88;
@@ -38,9 +38,9 @@ const NO_BUS: u32 = u32::MAX;
 
 const DECK_VTABLE: u64 = 0x061D_A120;
 const DECK_METHODS: usize = 27;
+const DECK_DESTROY: usize = 0;
 const DECK_PREPARE: usize = 7;
 const DECK_UPDATE: usize = 11;
-const DECK_STATION: u64 = 0x78;
 const DECK_PLAY_STATE: u64 = 0x94;
 const DECK_PLAYING: u32 = 2;
 const DECK_BUS: u64 = 0x9c;
@@ -122,37 +122,50 @@ pub const KNOWN: [Signature; 13] = [
     (RING_CLEAR, [0x56, 0x48, 0x83, 0xec, 0x20, 0x80, 0x79, 0x51]),
 ];
 
-static FILL: OnceLock<Fill> = OnceLock::new();
-static STREAM: AtomicU32 = AtomicU32::new(0);
+static SOURCE: OnceLock<Source> = OnceLock::new();
+static STREAMS: AtomicU32 = AtomicU32::new(0);
 
-pub fn set_fill(fill: Fill) {
-    FILL.get_or_init(|| fill);
+pub fn set_source(source: Source) {
+    SOURCE.get_or_init(|| source);
 }
 
-pub fn take_over(deck: u64, station: u64, volume: f32) -> bool {
-    let Some(mut methods) = read_all::<u64>(image(DECK_VTABLE), DECK_METHODS).filter(|_| read(deck) == Some(image(DECK_VTABLE))) else {
+pub fn take_over(station: u64) -> bool {
+    let (Some(mut methods), Some(keep)) = (read_all::<u64>(image(DECK_VTABLE), DECK_METHODS), text::do_nothing()) else {
         return false;
     };
+    let deck = station + block::DECK;
+    if ![image(DECK_VTABLE), station + block::VTABLE].contains(&read(deck).unwrap_or(0)) {
+        return false;
+    }
+    methods[DECK_DESTROY] = keep;
     methods[DECK_PREPARE] = prepare as *const () as u64;
     methods[DECK_UPDATE] = update as *const () as u64;
-    write_all(station + BLOCK_VTABLE, &methods) && write(deck + DECK_VOLUME, volume - OUTSIDE_AUDIO_GAIN) && write(deck, station + BLOCK_VTABLE)
+    write_all(station + block::VTABLE, &methods) && write(deck, station + block::VTABLE)
 }
 
-pub fn give_back(deck: u64, station: u64) -> bool {
-    is_ours(deck, station) && write(deck, image(DECK_VTABLE)) && sound_of(deck).is_some()
+pub fn give_back(station: u64) {
+    for method in [DECK_PREPARE, DECK_UPDATE] {
+        if let Some(original) = read::<u64>(image(DECK_VTABLE) + method as u64 * 8) {
+            write(station + block::VTABLE + method as u64 * 8, original);
+        }
+    }
 }
 
-pub fn is_ours(deck: u64, station: u64) -> bool {
-    read(deck) == Some(station + BLOCK_VTABLE)
+pub fn set_volume(station: u64, volume: f32) {
+    write(station + block::DECK + DECK_VOLUME, volume - OUTSIDE_AUDIO_GAIN);
+}
+
+pub fn is_heard(station: u64) -> bool {
+    read::<u32>(station + STATION_BUS).is_some_and(|bus| bus != NO_BUS) || sound_of(station + block::DECK).is_some()
 }
 
 pub fn build_ring(station: u64) {
     let construct: Single = game(RING_CONSTRUCT);
     let build: RingBuild = game(RING_BUILD);
-    let ring = station + BLOCK_RING;
+    let ring = station + block::RING;
     construct(ring);
     write(ring + RING_OWNERS, 1u32);
-    build(ring, station + BLOCK_SAMPLES, RING_SIZE, 1, 1);
+    build(ring, station + block::SAMPLES, RING_SIZE, 1, 1);
 }
 
 extern "system" fn prepare(deck: u64) -> i32 {
@@ -165,42 +178,47 @@ extern "system" fn update(deck: u64) -> i32 {
 
 fn call(deck: u64, method: usize) -> i32 {
     super::called_by_game(|| {
-        let Some(original) = read(image(DECK_VTABLE) + method as u64 * 8) else {
-            return 0;
-        };
-        let original: DeckCall = function(original);
-        let Some(station) = read(deck + DECK_STATION).and_then(read::<u64>).filter(|station| is_ours(deck, *station)) else {
+        let original: DeckCall = function(peek(image(DECK_VTABLE) + method as u64 * 8));
+        let station = deck - block::DECK;
+        let bus: u32 = peek(station + STATION_BUS);
+        if bus == NO_BUS && peek::<u32>(station + block::STREAM) == 0 {
             return original(deck);
-        };
-        start(deck, station);
-        let result = original(deck);
-        if let Some(sound) = sound_of(deck) {
-            set_sides(sound);
-            play_whole_blocks(sound, station + BLOCK_RING);
-            feed(station);
         }
+        start(deck, station, bus);
+        let result = original(deck);
+        let Some(sound) = sound_of(deck) else {
+            write(station + block::STREAM, 0u32);
+            return result;
+        };
+        set_sides(sound);
+        play_whole_blocks(sound, station + block::RING);
+        feed(station);
         result
     })
 }
 
-fn start(deck: u64, station: u64) {
-    if read(deck + DECK_PLAY_STATE) == Some(DECK_PLAYING) || sound_of(deck).is_some() {
+fn start(deck: u64, station: u64, bus: u32) {
+    if bus == NO_BUS || peek::<u32>(deck + DECK_PLAY_STATE) == DECK_PLAYING || sound_of(deck).is_some() {
         return;
     }
-    let Some(bus) = read(station + STATION_BUS).filter(|bus| *bus != NO_BUS) else {
+    let (Some(source), Some(hash)) = (SOURCE.get(), block::hash_of(station)) else {
         return;
     };
+    if !(source.ready)(hash) {
+        return;
+    }
     let Some(sound) = create(deck, station, bus) else {
         return;
     };
     let clear: Single = game(RING_CLEAR);
     let attach: SoundAttach = game(SOUND_ATTACH);
-    let stream = STREAM.fetch_add(1, Ordering::Relaxed) + 1;
-    clear(station + BLOCK_RING);
+    let stream = STREAMS.fetch_add(1, Ordering::Relaxed) + 1;
+    clear(station + block::RING);
+    write(station + block::STREAM, stream);
     let sides = set_sides(sound);
-    let attached = attach(sound, station + BLOCK_RING, CHANNELS, RATE) != 0;
+    let attached = attach(sound, station + block::RING, CHANNELS, RATE) != 0;
     feed(station);
-    vicehook::log(&format!("sound {stream} attached {attached}, sides set {sides}"));
+    vicehook::log(&format!("sound {stream} for station {hash:08x} attached {attached}, sides set {sides}"));
 }
 
 fn create(deck: u64, station: u64, bus: u32) -> Option<u64> {
@@ -264,19 +282,19 @@ fn play_whole_blocks(sound: u64, ring: u64) {
 }
 
 fn feed(station: u64) {
-    let ring = station + BLOCK_RING;
-    let (Some(fill), Some([at, held])) = (FILL.get(), read::<[u32; 2]>(ring + RING_WRITE)) else {
+    let ring = station + block::RING;
+    let (Some(source), Some(hash), Some([at, held])) = (SOURCE.get(), block::hash_of(station), read::<[u32; 2]>(ring + RING_WRITE)) else {
         return;
     };
     let room = RING_SIZE.saturating_sub(held) / FRAME * FRAME;
     if room < RING_STEP || at >= RING_SIZE {
         return;
     }
-    let stream = STREAM.load(Ordering::Relaxed);
+    let stream = peek(station + block::STREAM);
     let to_end = room.min(RING_SIZE - at);
     for (from, size) in [(at, to_end), (0, room - to_end)] {
-        let samples = (station + BLOCK_SAMPLES + u64::from(from)) as *mut i16;
-        fill(stream, unsafe { std::slice::from_raw_parts_mut(samples, size as usize / SAMPLE) });
+        let samples = (station + block::SAMPLES + u64::from(from)) as *mut i16;
+        (source.fill)(hash, stream, unsafe { std::slice::from_raw_parts_mut(samples, size as usize / SAMPLE) });
     }
     locked(ring + RING_LOCK, || {
         let held = read::<u32>(ring + RING_HELD).unwrap_or(0) + room;

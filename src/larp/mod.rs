@@ -1,9 +1,11 @@
+mod block;
 mod hash;
 mod info;
 mod memory;
 mod radio;
 mod sound;
 mod text;
+mod tune;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -14,14 +16,14 @@ type Signature = (u64, [u8; 8]);
 
 static INFLIGHT: AtomicU32 = AtomicU32::new(0);
 
-pub fn install(base: u64, fill: Fill) -> bool {
+pub fn install(base: u64, source: Source) -> bool {
     memory::set_base(base);
-    let known = radio::KNOWN.iter().chain(&sound::KNOWN);
+    let known = radio::KNOWN.iter().chain(&sound::KNOWN).chain(&tune::KNOWN);
     if let Some((at, _)) = known.clone().find(|(at, code)| !memory::matches(memory::image(*at), code)) {
         vicehook::log(&format!("the game function at {at:#x} does not match this game build: no station"));
         return false;
     }
-    sound::set_fill(fill);
+    sound::set_source(source);
     true
 }
 
@@ -44,5 +46,6 @@ fn called_by_game<R>(run: impl FnOnce() -> R) -> R {
 }
 
 pub use hash::name_hash;
-pub use radio::Radio;
-pub use sound::Fill;
+pub use radio::{Listing, Radio};
+pub use sound::Source;
+pub use tune::tune_in;

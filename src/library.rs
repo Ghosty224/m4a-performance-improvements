@@ -1,30 +1,46 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use rubato::Resampler;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
-use crate::station::{CHANNELS, RATE};
+use crate::station::CHANNELS;
+use crate::timetable::RATE;
 use crate::vicehook;
 
-pub struct Playlist {
-    paths: Vec<PathBuf>,
-    order: Vec<usize>,
-    at: usize,
-    seed: u64,
-}
-
-pub struct Decoder {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Song {
+    pub path: PathBuf,
     pub title: String,
     pub artist: String,
     pub length: u64,
+}
+
+#[derive(Default)]
+pub struct Library {
+    known: HashMap<PathBuf, (Stamp, Song)>,
+    changed: bool,
+}
+
+type Stamp = (u64, u64);
+
+pub struct Decoder {
+    title: String,
+    artist: String,
+    length: u64,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track: u32,
+    rate: u64,
+    unwanted: usize,
     resampler: Option<rubato::FftFixedIn<f32>>,
     pending: [Vec<f32>; CHANNELS],
 }
@@ -33,12 +49,12 @@ const EXTENSIONS: [&str; 2] = ["flac", "mp3"];
 const RESAMPLE_FRAMES: usize = 1024;
 const RESAMPLE_PARTS: usize = 2;
 
-pub fn scan(folders: &[PathBuf]) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+pub fn scan(folders: &[PathBuf], stop: &dyn Fn() -> bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut found, mut unreadable) = (Vec::new(), Vec::new());
     let mut pending = folders.to_vec();
-    while let Some(folder) = pending.pop() {
+    while let Some(folder) = pending.pop().filter(|_| !stop()) {
         let Ok(entries) = std::fs::read_dir(&folder) else {
-            vicehook::log(&format!("cannot read folder {}", folder.display()));
+            unreadable.push(folder);
             continue;
         };
         for path in entries.flatten().map(|entry| entry.path()) {
@@ -50,56 +66,65 @@ pub fn scan(folders: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     found.sort();
-    found
+    found.dedup();
+    (found, unreadable)
 }
 
-impl Playlist {
-    pub fn new(paths: Vec<PathBuf>, seed: u64) -> Playlist {
-        let mut playlist = Playlist { paths, order: Vec::new(), at: 0, seed: seed | 1 };
-        playlist.shuffle();
-        playlist
+impl Library {
+    pub fn load(file: &Path) -> Library {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        Library { known: text.lines().filter_map(from_line).map(|(stamp, song)| (song.path.clone(), (stamp, song))).collect(), changed: false }
     }
 
-    pub fn back(&mut self, songs: usize) {
-        self.at = self.at.saturating_sub(songs);
-    }
-
-    fn shuffle(&mut self) {
-        self.order = (0..self.paths.len()).collect();
-        for i in (1..self.order.len()).rev() {
-            let j = (self.random() % (i as u64 + 1)) as usize;
-            self.order.swap(i, j);
+    pub fn save(&mut self, file: &Path) {
+        if !std::mem::take(&mut self.changed) {
+            return;
         }
-        self.at = 0;
+        let text: String = self.known.values().map(|(stamp, song)| to_line(*stamp, song)).collect();
+        if let Err(error) = std::fs::write(file, text) {
+            vicehook::log(&format!("cannot write {}: {error}", file.display()));
+        }
     }
 
-    fn random(&mut self) -> u64 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 7;
-        self.seed ^= self.seed << 17;
-        self.seed
-    }
-}
-
-impl Iterator for Playlist {
-    type Item = PathBuf;
-
-    fn next(&mut self) -> Option<PathBuf> {
-        if self.at >= self.order.len() {
-            let last = self.order.last().copied();
-            self.shuffle();
-            if self.order.len() > 1 && self.order.first().copied() == last {
-                self.order.swap(0, 1);
+    pub fn songs(&mut self, folders: &[PathBuf], stop: &AtomicBool) -> Vec<Song> {
+        let stopped = || stop.load(Ordering::SeqCst);
+        let (found, unreadable) = scan(folders, &stopped);
+        for folder in unreadable {
+            vicehook::log(&format!("cannot read folder {}", folder.display()));
+        }
+        let mut songs = Vec::new();
+        for path in found {
+            if stopped() {
+                break;
+            }
+            let song = self.song(path);
+            if song.length != 0 {
+                songs.push(song);
             }
         }
-        let index = *self.order.get(self.at)?;
-        self.at += 1;
-        self.paths.get(index).cloned()
+        songs
+    }
+
+    fn song(&mut self, path: PathBuf) -> Song {
+        let stamp = stamp(&path).unwrap_or_default();
+        if let Some((_, song)) = self.known.get(&path).filter(|(known, _)| *known == stamp) {
+            return song.clone();
+        }
+        let song = match Decoder::open(&path, 0) {
+            Some(mut decoder) => Song { length: decoder.length(), title: decoder.title, artist: decoder.artist, path: path.clone() },
+            None => Song { path: path.clone(), ..Song::default() },
+        };
+        if song.length == 0 {
+            vicehook::log(&format!("cannot play {}", path.display()));
+        }
+        self.known.insert(path, (stamp, song.clone()));
+        self.changed = true;
+        song
     }
 }
 
 impl Decoder {
-    pub fn open(path: &Path) -> Option<Decoder> {
+    pub fn open(path: &Path, from: u64) -> Option<Decoder> {
         let file = std::fs::File::open(path).ok()?;
         let stream = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
@@ -109,7 +134,7 @@ impl Decoder {
         let mut probed = symphonia::default::get_probe().format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
         let track = probed.format.default_track()?.clone();
         let rate = track.codec_params.sample_rate.filter(|rate| *rate != 0)?;
-        let length = track.codec_params.n_frames.map_or(0, |frames| frames * RATE / u64::from(rate));
+        let length = track.codec_params.n_frames.unwrap_or(0);
         let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).ok()?;
         let resampler = if u64::from(rate) == RATE {
             None
@@ -121,7 +146,30 @@ impl Decoder {
         let tag = |key| [&file_tags, &stream_tags].into_iter().flatten().find_map(|tags| tag_of(tags, key));
         let title = tag(StandardTagKey::TrackTitle).or_else(|| path.file_stem().map(|name| name.to_string_lossy().into_owned())).unwrap_or_default();
         let artist = tag(StandardTagKey::Artist).unwrap_or_default();
-        Some(Decoder { title, artist, length, format: probed.format, decoder, track: track.id, resampler, pending: Default::default() })
+        let rate = u64::from(rate);
+        let mut decoder =
+            Decoder { title, artist, length, format: probed.format, decoder, track: track.id, rate, unwanted: 0, resampler, pending: Default::default() };
+        decoder.seek(from);
+        Some(decoder)
+    }
+
+    fn seek(&mut self, from: u64) {
+        if from == 0 {
+            return;
+        }
+        let time = Time::new(from / RATE, (from % RATE) as f64 / RATE as f64);
+        let landed = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }).map_or(0, |to| to.actual_ts);
+        self.decoder.reset();
+        self.unwanted = from.saturating_sub(landed * RATE / self.rate) as usize * CHANNELS;
+    }
+
+    fn length(&mut self) -> u64 {
+        if self.length == 0 {
+            while let Ok(packet) = self.format.next_packet() {
+                self.length += if packet.track_id() == self.track { packet.dur() } else { 0 };
+            }
+        }
+        self.length * RATE / self.rate
     }
 
     fn ready(&mut self) -> Option<Vec<i16>> {
@@ -144,7 +192,13 @@ impl Iterator for Decoder {
 
     fn next(&mut self) -> Option<Vec<i16>> {
         loop {
-            if let Some(samples) = self.ready() {
+            if let Some(mut samples) = self.ready() {
+                let unwanted = self.unwanted.min(samples.len());
+                self.unwanted -= unwanted;
+                samples.drain(..unwanted);
+                if samples.is_empty() {
+                    continue;
+                }
                 return Some(samples);
             }
             let packet = self.format.next_packet().ok()?;
@@ -164,6 +218,25 @@ impl Iterator for Decoder {
             }
         }
     }
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let file = std::fs::metadata(path).ok()?;
+    let modified = file.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some((file.len(), modified.as_secs()))
+}
+
+fn to_line((size, modified): Stamp, song: &Song) -> String {
+    let clean = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+    format!("{size}\t{modified}\t{}\t{}\t{}\t{}\n", song.length, song.path.display(), clean(&song.title), clean(&song.artist))
+}
+
+fn from_line(line: &str) -> Option<(Stamp, Song)> {
+    let mut parts = line.split('\t');
+    let mut number = || parts.next()?.parse().ok();
+    let (stamp, length) = ((number()?, number()?), number()?);
+    let mut text = || parts.next().map(String::from);
+    Some((stamp, Song { length, path: text()?.into(), title: text()?, artist: text()? }))
 }
 
 fn is_song(path: &Path) -> bool {
@@ -187,24 +260,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_playlist_plays_every_song_once_before_repeating() {
-        let paths: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("{i}.flac"))).collect();
-        let mut playlist = Playlist::new(paths, 42);
-        let mut first: Vec<PathBuf> = (0..5).map(|_| playlist.next().unwrap()).collect();
-        first.sort();
-        assert_eq!(first, playlist.paths);
-    }
-
-    #[test]
-    fn going_back_replays_the_song_or_the_one_before() {
-        let paths: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("{i}.flac"))).collect();
-        let mut playlist = Playlist::new(paths, 7);
-        let a = playlist.next().unwrap();
-        let b = playlist.next().unwrap();
-        playlist.back(1);
-        assert_eq!(playlist.next().unwrap(), b);
-        playlist.back(2);
-        assert_eq!(playlist.next().unwrap(), a);
+    fn a_song_is_remembered_with_its_length_and_tags() {
+        let song = Song { path: "F:\\Music\\a.flac".into(), title: "A\tB".into(), artist: "C".into(), length: 7 };
+        assert_eq!(from_line(to_line((1, 2), &song).trim_end_matches('\n')), Some(((1, 2), Song { title: "A B".into(), ..song })));
+        assert_eq!(from_line("broken"), None);
     }
 
     #[test]

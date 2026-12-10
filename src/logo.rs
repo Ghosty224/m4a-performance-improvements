@@ -1,0 +1,265 @@
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use image::{ImageFormat, ImageReader, Limits, RgbImage};
+
+use crate::vicehook;
+
+type Color = [u8; 3];
+
+pub const SIZE: u32 = 256;
+pub const BYTES_MAX: usize = 512 * 1024;
+const DEFAULT: &[u8] = include_bytes!("../assets/logo.png");
+const PIXELS_MAX: u32 = 12_000;
+const DECODED_MAX: u64 = 512 * 1024 * 1024;
+
+const BLOCKS: usize = SIZE as usize / 4;
+const BLOCK_BYTES: usize = 16;
+const PAGE: usize = 0x1000;
+const PIXELS: usize = BLOCKS * BLOCKS * BLOCK_BYTES;
+const TILE_BLOCKS: usize = 16;
+const TILE_BITS_X: [usize; 4] = [6, 7, 9, 11];
+const TILE_BITS_Y: [usize; 4] = [4, 5, 8, 10];
+const BC3: u32 = 77;
+const OPAQUE: [u8; 8] = [0xff, 0xff, 0, 0, 0, 0, 0, 0];
+const LISTING_VERSION: u32 = 634;
+const CHUNK_ALIGN: usize = 256;
+const COMPRESSED: u64 = 8;
+
+pub fn prepare(source: Option<&Path>, folder: &Path) -> Option<u64> {
+    let Some(source) = source else {
+        return keep(DEFAULT, folder);
+    };
+    let copy = folder.join(format!("{:016x}.source", stamp(source)?));
+    if let Some(key) = std::fs::read_to_string(&copy).ok().and_then(|key| u64::from_str_radix(&key, 16).ok()).filter(|key| image_file(folder, *key).is_file()) {
+        return Some(key);
+    }
+    let Some(png) = std::fs::read(source).ok().and_then(|bytes| square(&bytes)) else {
+        vicehook::log(&format!("cannot read the logo {}", source.display()));
+        return keep(DEFAULT, folder);
+    };
+    let key = keep(&png, folder)?;
+    let _ = std::fs::write(copy, format!("{key:016x}"));
+    Some(key)
+}
+
+pub fn keep(png: &[u8], folder: &Path) -> Option<u64> {
+    let key = hash(png);
+    let file = image_file(folder, key);
+    if !file.is_file() {
+        std::fs::write(&file, png).ok()?;
+    }
+    Some(key)
+}
+
+pub fn keep_shared(key: u64, png: &[u8], folder: &Path) -> bool {
+    png.len() <= BYTES_MAX && hash(png) == key && decode(png).is_some_and(|image| image.dimensions() == (SIZE, SIZE)) && keep(png, folder).is_some()
+}
+
+pub fn image_file(folder: &Path, key: u64) -> PathBuf {
+    folder.join(format!("{key:016x}.png"))
+}
+
+pub fn texture(key: u64) -> u64 {
+    hash(texture_name(key).as_bytes())
+}
+
+pub fn pool_name(folder: &Path, key: u64) -> PathBuf {
+    folder.join(format!("{key:016x}.ttpf"))
+}
+
+pub fn has_pool(folder: &Path, key: u64) -> bool {
+    pool_name(folder, key).is_file()
+}
+
+pub fn make_pool(folder: &Path, key: u64) -> Option<()> {
+    let file = pool_name(folder, key);
+    if file.is_file() {
+        return Some(());
+    }
+    let image = decode(&std::fs::read(image_file(folder, key)).ok()?)?;
+    let part = file.with_extension("part");
+    std::fs::write(&part, pool(texture(key), &pixels(&image))?).ok()?;
+    std::fs::rename(&part, &file).ok()
+}
+
+fn texture_name(key: u64) -> String {
+    format!("viceradio_{key:016x}")
+}
+
+fn square(bytes: &[u8]) -> Option<Vec<u8>> {
+    let image = decode(bytes)?;
+    let side = image.width().min(image.height());
+    let (x, y) = ((image.width() - side) / 2, (image.height() - side) / 2);
+    let middle = image::imageops::crop_imm(&image, x, y, side, side).to_image();
+    let small = image::imageops::resize(&middle, SIZE, SIZE, image::imageops::FilterType::Triangle);
+    let mut png = Cursor::new(Vec::new());
+    small.write_to(&mut png, ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
+fn decode(bytes: &[u8]) -> Option<RgbImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(PIXELS_MAX), Some(PIXELS_MAX), Some(DECODED_MAX));
+    reader.limits(limits);
+    let mut image = reader.decode().ok()?.into_rgba8();
+    for pixel in image.pixels_mut() {
+        let [.., alpha] = pixel.0;
+        pixel.0 = pixel.0.map(|value| (u16::from(value) * u16::from(alpha) / 255) as u8);
+    }
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(RgbImage::from_fn(width, height, |x, y| image::Rgb([0, 1, 2].map(|at| image.get_pixel(x, y).0[at]))))
+}
+
+fn stamp(source: &Path) -> Option<u64> {
+    let file = std::fs::metadata(source).ok()?;
+    let modified = file.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(hash(format!("{}|{}|{}", source.display(), file.len(), modified.as_millis()).as_bytes()))
+}
+
+fn pool(texture: u64, pixels: &[u8]) -> Option<Vec<u8>> {
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    packed.write_all(pixels).ok()?;
+    let packed = packed.finish().ok()?;
+    let pad = packed.len().wrapping_neg() % CHUNK_ALIGN;
+    let start = CHUNK_ALIGN + PAGE;
+    let end = start + packed.len() + pad;
+    let top = PAGE + pixels.len();
+    let mut file = Vec::with_capacity(end);
+    file.extend(b"RDS5");
+    file.extend(3u32.to_le_bytes());
+    for part in [22 << 56 | top as u64, chunk(CHUNK_ALIGN, 0, 0, 0), chunk(start, COMPRESSED, PAGE, pad), chunk(end, COMPRESSED, top, pad)] {
+        file.extend(part.to_le_bytes());
+    }
+    file.resize(CHUNK_ALIGN, 0);
+    file.extend(b"ETPF");
+    for part in [LISTING_VERSION, 1, 16, (SIZE - 1) | (SIZE - 1) << 14 | 1 << 28, BC3 << 3 | 1 << 21 | 2 << 23, 1, 0] {
+        file.extend(part.to_le_bytes());
+    }
+    file.extend(texture.to_le_bytes());
+    file.resize(start, 0);
+    file.extend(&packed);
+    file.resize(end, 0);
+    Some(file)
+}
+
+fn chunk(offset: usize, codec: u64, address: usize, pad: usize) -> u64 {
+    (offset / CHUNK_ALIGN) as u64 | codec << 26 | ((address / PAGE) as u64) << 30 | (pad as u64) << 52
+}
+
+fn pixels(image: &RgbImage) -> Vec<u8> {
+    let mut out = vec![0; PIXELS];
+    for y in 0..BLOCKS {
+        for x in 0..BLOCKS {
+            let spread = |value: usize, bits: [usize; 4]| bits.iter().enumerate().map(|(bit, to)| (value >> bit & 1) << to).sum::<usize>();
+            let tile = y / TILE_BLOCKS * (BLOCKS / TILE_BLOCKS) + x / TILE_BLOCKS;
+            let at = tile * PAGE + spread(x, TILE_BITS_X) + spread(y, TILE_BITS_Y);
+            let colors = std::array::from_fn(|i| image.get_pixel((x * 4 + i % 4) as u32, (y * 4 + i / 4) as u32).0);
+            out[at..at + BLOCK_BYTES].copy_from_slice(&bc3(&colors));
+        }
+    }
+    out
+}
+
+fn bc3(colors: &[Color; 16]) -> [u8; BLOCK_BYTES] {
+    let mut ends = (colors[0], colors[0]);
+    for (at, color) in colors.iter().enumerate() {
+        for other in &colors[at + 1..] {
+            if distance(*color, *other) > distance(ends.0, ends.1) {
+                ends = (*color, *other);
+            }
+        }
+    }
+    let (low, high) = (to_565(ends.0).min(to_565(ends.1)), to_565(ends.0).max(to_565(ends.1)));
+    let (a, b) = (from_565(high), from_565(low));
+    let palette = [a, b, mix(a, b), mix(b, a)];
+    let nearest = |color: &Color| (0..4).min_by_key(|at| distance(*color, palette[*at as usize])).unwrap_or(0u32);
+    let indices = colors.iter().enumerate().fold(0, |indices, (at, color)| indices | nearest(color) << (2 * at));
+    let mut block = [0; BLOCK_BYTES];
+    block[..8].copy_from_slice(&OPAQUE);
+    block[8..10].copy_from_slice(&high.to_le_bytes());
+    block[10..12].copy_from_slice(&low.to_le_bytes());
+    block[12..].copy_from_slice(&indices.to_le_bytes());
+    block
+}
+
+fn distance(a: Color, b: Color) -> i32 {
+    a.iter().zip(b).map(|(a, b)| (i32::from(*a) - i32::from(b)).pow(2)).sum()
+}
+
+fn mix(a: Color, b: Color) -> Color {
+    std::array::from_fn(|at| ((2 * u16::from(a[at]) + u16::from(b[at])) / 3) as u8)
+}
+
+fn to_565([r, g, b]: Color) -> u16 {
+    let scale = |value: u8, to: u16| (u32::from(value) * u32::from(to) + 127) as u16 / 255;
+    scale(r, 31) << 11 | scale(g, 63) << 5 | scale(b, 31)
+}
+
+fn from_565(value: u16) -> Color {
+    [(value >> 11) * 8 + (value >> 13), (value >> 5 & 63) * 4 + (value >> 9 & 3), (value & 31) * 8 + (value >> 2 & 7)].map(|value| value as u8)
+}
+
+pub fn hash(data: &[u8]) -> u64 {
+    const FIRST: u64 = 0x87C3_7B91_1142_53D5;
+    const SECOND: u64 = 0x4CF5_AD43_2745_937F;
+    let word = |part: &[u8]| part.iter().rev().fold(0, |word, byte| word << 8 | u64::from(*byte));
+    let first = |word: u64| word.wrapping_mul(FIRST).rotate_left(31).wrapping_mul(SECOND);
+    let second = |word: u64| word.wrapping_mul(SECOND).rotate_left(33).wrapping_mul(FIRST);
+    let (mut a, mut b) = (0u64, 0u64);
+    let (parts, rest) = data.as_chunks::<16>();
+    for part in parts {
+        a = (a ^ first(word(&part[..8]))).rotate_left(27).wrapping_add(b).wrapping_mul(5).wrapping_add(0x52DC_E729);
+        b = (b ^ second(word(&part[8..]))).rotate_left(31).wrapping_add(a).wrapping_mul(5).wrapping_add(0x3849_5AB5);
+    }
+    let (low, high) = rest.split_at(rest.len().min(8));
+    let length = data.len() as u64;
+    a ^= first(word(low)) ^ length;
+    b ^= second(word(high)) ^ length;
+    a = a.wrapping_add(b);
+    b = b.wrapping_add(a);
+    finish(a).wrapping_add(finish(b))
+}
+
+fn finish(mut value: u64) -> u64 {
+    value = (value ^ value >> 33).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    value = (value ^ value >> 33).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    value ^ value >> 33
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_texture_hash_is_the_one_of_the_game() {
+        assert_eq!(hash(b"radio_flash_fm"), 0x3DEB_A55F_48DF_F63C);
+    }
+
+    #[test]
+    fn the_first_logo_gives_the_pool_the_game_already_loads() {
+        let image = decode(DEFAULT).unwrap();
+        let ours = pool(hash(b"radio_viceradio"), &pixels(&image)).unwrap();
+        std::fs::write(std::env::temp_dir().join("viceradio-test.ttpf"), &ours).unwrap();
+        assert_eq!(ours[..0x8], *b"RDS5\x03\0\0\0");
+        assert_eq!(&ours[0x100..0x104], b"ETPF");
+    }
+
+    #[test]
+    fn any_image_becomes_a_square_one() {
+        let mut bytes = Cursor::new(Vec::new());
+        RgbImage::from_pixel(300, 100, image::Rgb([200, 10, 10])).write_to(&mut bytes, ImageFormat::Bmp).unwrap();
+        let png = square(&bytes.into_inner()).unwrap();
+        let folder = std::env::temp_dir().join("viceradio-logo-test");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(keep_shared(hash(&png), &png, &folder));
+        assert!(!keep_shared(1, &png, &folder));
+        assert!(!keep_shared(hash(b"not an image"), b"not an image", &folder));
+        assert!(square(b"not an image").is_none());
+    }
+}

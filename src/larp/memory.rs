@@ -32,6 +32,10 @@ pub fn read<T: Copy + Default>(at: u64) -> Option<T> {
     read_into(at, &mut value).then_some(value[0])
 }
 
+pub fn peek<T: Copy>(at: u64) -> T {
+    unsafe { (at as *const T).read_unaligned() }
+}
+
 pub fn read_all<T: Copy + Default>(at: u64, count: usize) -> Option<Vec<T>> {
     let mut values = vec![T::default(); count];
     read_into(at, &mut values).then_some(values)

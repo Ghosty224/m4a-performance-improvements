@@ -10,9 +10,19 @@ struct Api {
     show_notification: Option<unsafe extern "C" fn(*const c_char)>,
     keyboard_register: Option<unsafe extern "C" fn(KeyHandler)>,
     keyboard_unregister: Option<unsafe extern "C" fn(KeyHandler)>,
+    block_game_input: Option<unsafe extern "C" fn(u32)>,
+    draw_rect: Option<unsafe extern "C" fn(f32, f32, f32, f32, u32)>,
+    draw_text: Option<unsafe extern "C" fn(*const c_char, f32, f32, f32, u32, i32)>,
+    draw_image: Option<unsafe extern "C" fn(i32, f32, f32, f32, f32, f32)>,
+    create_texture: Option<unsafe extern "C" fn(*const c_char) -> i32>,
+    native_init: Option<unsafe extern "C" fn(u64)>,
+    native_push: Option<unsafe extern "C" fn(u64)>,
+    native_call: Option<unsafe extern "C" fn() -> *const u64>,
 }
 
 pub type KeyHandler = extern "C" fn(u32, u16, u8, i32, i32, i32, i32);
+
+const KEYBOARD_AND_PAD: u32 = 3;
 
 static API: OnceLock<Option<Api>> = OnceLock::new();
 
@@ -64,6 +74,52 @@ pub fn notify(text: &str) {
     unsafe { show(text.as_ptr()) };
 }
 
+pub fn can_draw() -> bool {
+    api().is_some_and(|api| api.draw_rect.is_some() && api.draw_text.is_some())
+}
+
+pub fn keep_input_from_game() {
+    if let Some(block) = api().and_then(|api| api.block_game_input) {
+        unsafe { block(KEYBOARD_AND_PAD) };
+    }
+}
+
+pub fn draw_rect(x: f32, y: f32, w: f32, h: f32, color: u32) {
+    if let Some(draw) = api().and_then(|api| api.draw_rect) {
+        unsafe { draw(x, y, w, h, color) };
+    }
+}
+
+pub fn draw_text(text: &str, x: f32, y: f32, size: f32, color: u32, align: i32) {
+    let (Some(draw), Some(text)) = (api().and_then(|api| api.draw_text), c_text(text)) else {
+        return;
+    };
+    unsafe { draw(text.as_ptr(), x, y, size, color, align) };
+}
+
+pub fn draw_image(image: i32, x: f32, y: f32, w: f32, h: f32) {
+    if let Some(draw) = api().and_then(|api| api.draw_image) {
+        unsafe { draw(image, x, y, w, h, 1.0) };
+    }
+}
+
+pub fn load_image(path: &str) -> Option<i32> {
+    let (create, path) = (api()?.create_texture?, c_text(path)?);
+    Some(unsafe { create(path.as_ptr()) }).filter(|image| *image >= 0)
+}
+
+pub fn native(id: u64, cells: &[u64]) -> [u64; 2] {
+    let Some((init, push, call)) = api().and_then(|api| Some((api.native_init?, api.native_push?, api.native_call?))) else {
+        return [0; 2];
+    };
+    unsafe {
+        init(id);
+        cells.iter().for_each(|cell| push(*cell));
+        let result = call();
+        if result.is_null() { [0; 2] } else { [*result, *result.add(1)] }
+    }
+}
+
 pub fn log(text: &str) {
     let (Some(api), Some(text)) = (api(), c_text(&format!("viceradio: {text}"))) else {
         return;
@@ -96,6 +152,14 @@ fn resolve() -> Option<Api> {
             show_notification: find("showNotification").map(|a| cast(a)),
             keyboard_register: find("keyboardHandlerRegister").map(|a| cast(a)),
             keyboard_unregister: find("keyboardHandlerUnregister").map(|a| cast(a)),
+            block_game_input: find("blockGameInput").map(|a| cast(a)),
+            draw_rect: find("drawRect").map(|a| cast(a)),
+            draw_text: find("drawText").map(|a| cast(a)),
+            draw_image: find("drawImage").map(|a| cast(a)),
+            create_texture: find("createTexture").map(|a| cast(a)),
+            native_init: find("nativeInit").map(|a| cast(a)),
+            native_push: find("nativePush64").map(|a| cast(a)),
+            native_call: find("nativeCall").map(|a| cast(a)),
         })
     }
 }

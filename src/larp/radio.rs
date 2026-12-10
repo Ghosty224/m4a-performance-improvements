@@ -1,23 +1,29 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::hash::name_hash;
-use super::memory::{allocate, game, image, read, read_all, write, write_all};
-use super::{Signature, info, sound, text};
-use crate::vicehook;
+use super::memory::{game, image, read, read_all, write, write_all};
+use super::{Signature, block, info, sound, text};
+use crate::{logo, vicehook};
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listing {
+    pub hash: u32,
+    pub name: String,
+    pub logo: Option<u64>,
+}
+
+#[derive(Default)]
 pub struct Radio {
-    manager: u64,
-    station: u64,
-    hash: u32,
+    listings: Vec<Listing>,
+    volume: f32,
+    settled: bool,
+    tried: Vec<u64>,
 }
 
 type Settings = [u32; 16];
 type Construct = extern "system" fn(u64, u64) -> u64;
-type Init = extern "system" fn(u64);
+type Single = extern "system" fn(u64);
 type RequestInit = extern "system" fn(*mut DeckRequest) -> u64;
-type DeckAdd = extern "system" fn(u64, *mut DeckRequest) -> u64;
-type Allocate = extern "system" fn(u64, u64) -> u64;
+type DeckSetup = extern "system" fn(u64, u64, *mut DeckRequest) -> u8;
 type Records = extern "system" fn(u32) -> u64;
 type RecordFind = extern "system" fn(u64, u32, u32) -> u64;
 type RecordHash = extern "system" fn(u32) -> u32;
@@ -32,28 +38,29 @@ const LIST: u64 = 0x40;
 const COUNT: u64 = 0x840;
 const WHEEL: u64 = 0x964;
 const CURRENT: u64 = 0xF60;
-const STATIONS_MAX: u32 = 255;
+const STATIONS_MAX: usize = 255;
 
 const STATION_CONSTRUCT: u64 = 0x0198_4410;
 const STATION_INIT: u64 = 0x0242_ECB0;
+const STATION_TIMER: u64 = 0x8;
 const STATION_DECK_COUNT: u64 = 0x14;
 const STATION_DECKS: u64 = 0x20;
 const STATION_SETTINGS: u64 = 0x360;
 const STATION_HAS_NO_MUSIC: u64 = 0x651;
-const DECKS_MAX: usize = 64;
+const NO_TIMER: u16 = u16::MAX;
 
 const SETTINGS_NAME: usize = 2;
 const SETTINGS_ORDER: usize = 3;
 const SETTINGS_SPEECH: usize = 14;
 const SETTINGS_TRACKS: usize = 15;
+const NOT_LISTED: u32 = 0xc00;
+const OFF_WHEEL: u32 = 0x400;
+const NOT_FOUND: u32 = 0x3000;
+const HIDDEN: u32 = 0x1000;
 const ORDER_STEP: u32 = 1000;
 
-const BLOCK_SETTINGS: u64 = 0x800;
-const BLOCK_MARK: u64 = 0x7f0;
-const BLOCK_TRACK: u64 = 0x900;
-const MARK: u64 = 0x3230_4f49_4441_5256;
-
-const DECK_ADD: u64 = 0x0245_E150;
+const DECK_CONSTRUCT: u64 = 0x0117_43C0;
+const DECK_SETUP: u64 = 0x011B_0A90;
 const DECK_REQUEST_INIT: u64 = 0x009B_2EC0;
 const DECK_TITLE_COUNT: u64 = 0xb8;
 const DECK_TITLES: u64 = 0xc0;
@@ -63,7 +70,6 @@ const ENDLESS: f64 = 1_000_000.0;
 const REQUEST_CATEGORY: usize = 2;
 const REQUEST_TRACK: usize = 3;
 
-const ALLOCATE: u64 = 0x04D9_C140;
 const RECORDS: u64 = 0x04DD_B100;
 const RECORD_FIND: u64 = 0x04E7_E0F0;
 const RECORD_HASH: u64 = 0x04E6_6270;
@@ -81,114 +87,120 @@ const TRACK_HEADER: [u8; 8] = [0x0f, 0xaa, 0xaa, 0xaa, 0xaa, 0, 0, 0];
 pub const KNOWN: [Signature; 8] = [
     (STATION_CONSTRUCT, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
     (STATION_INIT, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
-    (DECK_ADD, [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83]),
+    (DECK_CONSTRUCT, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89]),
+    (DECK_SETUP, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48]),
     (DECK_REQUEST_INIT, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce]),
-    (ALLOCATE, [0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x48, 0x89]),
     (RECORDS, [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0x96, 0x32]),
     (RECORD_FIND, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x45]),
     (RECORD_HASH, [0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x54, 0x24]),
 ];
 
-static WARNED: AtomicBool = AtomicBool::new(false);
-
 impl Radio {
-    pub fn add(name: &str, title: &str) -> Option<Radio> {
-        let manager = manager()?;
-        let (stations, wheel) = stations(manager)?;
-        let hash = name_hash(name);
-        let station = match stations.iter().copied().find(|station| hash_of(*station) == Some(hash)) {
-            Some(station) => keep(station, hash)?,
-            None => insert(manager, &stations, wheel, hash)?,
-        };
-        let labelled = text::show_name(title);
-        let listed = info::add(manager, hash);
-        vicehook::log(&format!("station named {title:?} {labelled}, listed {listed}"));
-        Some(Radio { manager, station, hash })
-    }
-
-    pub fn tuned(&self) -> bool {
-        read(self.manager + CURRENT) == Some(self.station)
-    }
-
-    pub fn play(&self, volume: f32) {
-        let decks = decks(self.station);
-        if decks.iter().any(|deck| sound::is_ours(*deck, self.station)) {
+    pub fn show(&mut self, listings: Vec<Listing>, volume: f32) {
+        if self.listings == listings && self.volume == volume {
             return;
         }
-        let Some(deck) = decks.first().copied().or_else(|| add_deck(self.station)) else {
+        (self.listings, self.volume, self.settled) = (listings, volume, false);
+    }
+
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    pub fn settle(&mut self) {
+        let Some((manager, list)) = manager().and_then(|manager| Some((manager, stations(manager)?))) else {
             return;
         };
-        if !sound::take_over(deck, self.station, volume) && !WARNED.swap(true, Ordering::Relaxed) {
-            vicehook::log(&format!("cannot play on deck {deck:#x}"));
+        let (ours, games): (Vec<u64>, Vec<u64>) = list.iter().copied().partition(|station| block::number(*station).is_some());
+        let timer = block::all().into_iter().find_map(timer_of);
+        let shown = |station: &u64| block::hash_of(*station).is_some_and(|hash| self.listings.iter().any(|listing| listing.hash == hash));
+        let heard: Vec<u64> = ours.into_iter().filter(|station| !shown(station) && in_use(manager, *station)).collect();
+        let room = STATIONS_MAX.saturating_sub(games.len() + heard.len()).min(if timer.is_some() { STATIONS_MAX } else { 1 });
+        let last = games.iter().filter_map(|station| settings_of(*station)).map(|settings| settings[SETTINGS_ORDER]).max().unwrap_or(0);
+        let stations: Vec<u64> = self.listings.iter().take(room).enumerate().map_while(|(at, listing)| self.station(listing, &games, timer, last + (at as u32 + 1) * ORDER_STEP)).collect();
+        let stays = |station: &u64| games.contains(station) || heard.contains(station) || stations.contains(station);
+        let mut kept: Vec<u64> = list.iter().copied().filter(stays).collect();
+        kept.extend(stations.iter().filter(|station| !list.contains(station)));
+        let entries: Vec<_> = self.listings.iter().zip(&stations).filter_map(|(listing, station)| Some((listing.hash, text::name_label(block::number(*station)?), listing.logo))).collect();
+        let known: Vec<u32> = block::all().iter().filter(|block| !heard.contains(block)).filter_map(|block| block::hash_of(*block)).collect();
+        let listed = info::set(manager, &known, &entries);
+        if kept != list && !replace(manager, &list, &kept) {
+            return;
+        }
+        write(manager + CHANGED, 1u8);
+        self.settled = heard.is_empty() && stations.len() == self.listings.len().min(STATIONS_MAX.saturating_sub(games.len()));
+        if self.settled {
+            vicehook::log(&format!("{} stations on the radio beside the game's {}, listed {listed}", stations.len(), games.len()));
         }
     }
 
-    pub fn show_song(&self, title: &str, artist: &str) -> bool {
-        let Some(titles) = decks(self.station).first().and_then(|deck| read::<u64>(deck + DECK_TITLES)).filter(|titles| *titles != 0) else {
+    pub fn tuned(&self) -> Option<u32> {
+        let current = read::<u64>(manager()? + CURRENT).filter(|station| *station != 0)?;
+        block::number(current)?;
+        block::hash_of(current)
+    }
+
+    pub fn show_song(&self, hash: u32, title: &str, artist: &str) -> bool {
+        let Some(station) = station_of(hash) else {
             return false;
         };
-        let Some(shown) = read(titles + TITLE_ID) else {
+        let (Some(number), Some(shown)) = (block::number(station), read(station + block::TITLES + TITLE_ID)) else {
             return false;
         };
-        let id = text::next_song_id(shown);
-        text::show_song(id, title, artist) && write(titles + TITLE_ID, id)
+        let id = text::next_song_id(number, shown);
+        text::show_song(id, title, artist) && write(station + block::TITLES + TITLE_ID, id)
     }
 
-    pub fn show_logo(&self, pool: &Path) -> bool {
-        info::show_logo(self.manager, self.hash, pool)
+    pub fn show_next_logo(&mut self, folder: &Path) -> bool {
+        let tried = &mut self.tried;
+        let wanted = self.listings.iter().filter_map(|listing| listing.logo).find(|key| !tried.contains(key) && logo::has_pool(folder, *key));
+        let Some(key) = wanted else {
+            return false;
+        };
+        tried.push(key);
+        let loaded = info::load_logo(key, &logo::pool_name(folder, key));
+        self.settled &= !loaded;
+        loaded
     }
 
-    pub fn remove(&self) {
-        if manager() != Some(self.manager) {
-            return;
+    pub fn leave(&self) {
+        for station in block::all() {
+            sound::give_back(station);
         }
-        let heard = decks(self.station).into_iter().fold(false, |heard, deck| sound::give_back(deck, self.station) | heard);
-        if heard || self.tuned() {
-            vicehook::log("station playing at unload: kept for the next load");
-            return;
-        }
-        let Some((mut stations, wheel)) = stations(self.manager) else {
+        let Some((manager, list)) = manager().and_then(|manager| Some((manager, stations(manager)?))) else {
             return;
         };
-        let Some(at) = stations.iter().position(|station| *station == self.station) else {
-            return;
+        let stays = |station: &u64| block::number(*station).is_none() || in_use(manager, *station);
+        let kept: Vec<u64> = list.iter().copied().filter(stays).collect();
+        let gone: Vec<u32> = list.iter().filter(|station| !stays(station)).filter_map(|station| block::hash_of(*station)).collect();
+        info::set(manager, &gone, &[]);
+        let left = replace(manager, &list, &kept) && write(manager + CHANGED, 1u8);
+        vicehook::log(&format!("{} stations taken off the radio {left}", gone.len()));
+    }
+
+    fn station(&self, listing: &Listing, games: &[u64], timer: Option<u16>, order: u32) -> Option<u64> {
+        let station = match station_of(listing.hash) {
+            Some(station) => refresh(station, listing.hash)?,
+            None => build(games, listing.hash, timer)?,
         };
-        stations.remove(at);
-        let count = stations.len() as u32;
-        stations.push(0);
-        info::remove(self.manager, self.hash);
-        let removed = write_all(self.manager + LIST, &stations)
-            && write(self.manager + COUNT, count)
-            && write(self.manager + WHEEL, if (at as u32) < wheel { wheel - 1 } else { wheel })
-            && write(self.manager + CHANGED, 1u8);
-        vicehook::log(&format!("station removed {removed}"));
+        let placed = write(station + block::SETTINGS + SETTINGS_ORDER as u64 * 4, order);
+        sound::set_volume(station, self.volume);
+        text::show_name(block::number(station)?, &listing.name);
+        placed.then_some(station)
     }
 }
 
-fn keep(station: u64, hash: u32) -> Option<u64> {
-    if read(station + BLOCK_MARK) != Some(MARK) {
-        vicehook::log("the station of an older ViceRadio is still there: restart the game");
-        return None;
-    }
-    let refreshed = track_record(hash).is_some_and(|track| write_all(station + BLOCK_TRACK, &track));
-    vicehook::log(&format!("station kept from the last load, track refreshed {refreshed}"));
-    Some(station)
+pub fn station_of(hash: u32) -> Option<u64> {
+    block::all().into_iter().find(|block| block::hash_of(*block) == Some(hash))
 }
 
-fn insert(manager: u64, stations: &[u64], wheel: u32, hash: u32) -> Option<u64> {
-    let station = build(stations, wheel, hash)?;
-    let count = stations.len() as u32;
-    let inserted = write(manager + LIST + u64::from(count) * 8, stations[wheel as usize])
-        && write(manager + COUNT, count + 1)
-        && write(manager + LIST + u64::from(wheel) * 8, station)
-        && write(manager + WHEEL, wheel + 1)
-        && write(manager + CHANGED, 1u8);
-    vicehook::log(&format!("station added at {wheel} as {station:#x} {inserted}"));
-    Some(station)
+fn refresh(station: u64, hash: u32) -> Option<u64> {
+    let track = track_record(hash)?;
+    (write_all(station + block::TRACK, &track) && sound::take_over(station)).then_some(station)
 }
 
-fn build(stations: &[u64], wheel: u32, hash: u32) -> Option<u64> {
-    let Some(mut settings) = plain_settings(&stations[1..wheel as usize]) else {
+fn build(games: &[u64], hash: u32, timer: Option<u16>) -> Option<u64> {
+    let Some(mut settings) = plain_settings(games) else {
         vicehook::log("no plain wheel station to take the settings layout from: no station added");
         return None;
     };
@@ -196,51 +208,57 @@ fn build(stations: &[u64], wheel: u32, hash: u32) -> Option<u64> {
         vicehook::log("the game has no sound for outside audio: no station added");
         return None;
     };
-    let last = stations.iter().filter_map(|station| settings_of(*station)).map(|settings| settings[SETTINGS_ORDER]).max().unwrap_or(0);
     settings[SETTINGS_NAME] = hash;
-    settings[SETTINGS_ORDER] = last + ORDER_STEP;
     settings[SETTINGS_TRACKS] = 0;
-    let station = allocate(sound::BLOCK)?;
-    if !write(station + BLOCK_SETTINGS, settings) || !write_all(station + BLOCK_TRACK, &track) || !write(station + BLOCK_MARK, MARK) {
+    let station = block::create(sound::BLOCK)?;
+    if !write(station + block::SETTINGS, settings) || !write_all(station + block::TRACK, &track) {
         return None;
     }
     let construct: Construct = game(STATION_CONSTRUCT);
-    let init: Init = game(STATION_INIT);
-    construct(station, station + BLOCK_SETTINGS);
+    let init: Single = game(STATION_INIT);
+    construct(station, station + block::SETTINGS);
     init(station);
     write(station + STATION_HAS_NO_MUSIC, 0u8);
+    if let Some(timer) = timer {
+        write(station + STATION_TIMER, timer);
+    }
     sound::build_ring(station);
+    let first_song = text::next_song_id(block::number(station)?, 0);
+    if !write_all(station + block::TITLES, &[0, first_song]) || !add_deck(station) || !sound::take_over(station) {
+        vicehook::log("the game refused the endless track: no station added");
+        return None;
+    }
     Some(station)
 }
 
-fn add_deck(station: u64) -> Option<u64> {
+fn add_deck(station: u64) -> bool {
     let records: Records = game(RECORDS);
     let find: RecordFind = game(RECORD_FIND);
     let init: RequestInit = game(DECK_REQUEST_INIT);
-    let add: DeckAdd = game(DECK_ADD);
-    let allocate: Allocate = game(ALLOCATE);
+    let construct: Single = game(DECK_CONSTRUCT);
+    let setup: DeckSetup = game(DECK_SETUP);
+    let deck = station + block::DECK;
     let mut request = DeckRequest([0; 40]);
     init(&mut request);
     request.0[REQUEST_CATEGORY] = find(records(RADIO_RECORDS), SONG_CATEGORY, CATEGORY_RECORD);
-    request.0[REQUEST_TRACK] = station + BLOCK_TRACK;
-    let deck = Some(add(station, &mut request)).filter(|deck| *deck != 0)?;
-    write(deck + DECK_LENGTH, ENDLESS);
-    let titles = allocate(8, 8);
-    if titles != 0 && read(deck + DECK_TITLES) == Some(0u64) {
-        write_all(titles, &[0, text::SONG_IDS[0]]);
-        write(deck + DECK_TITLES, titles);
-        write_all(deck + DECK_TITLE_COUNT, &[1u32, 1]);
+    request.0[REQUEST_TRACK] = station + block::TRACK;
+    construct(deck);
+    if setup(deck, station, &mut request) == 0 {
+        return false;
     }
-    Some(deck)
+    write(deck + DECK_LENGTH, ENDLESS)
+        && write(deck + DECK_TITLES, station + block::TITLES)
+        && write_all(deck + DECK_TITLE_COUNT, &[1u32, 1])
+        && write(station + STATION_DECKS, deck)
+        && write(station + STATION_DECK_COUNT, 1u32)
 }
 
 fn track_record(hash: u32) -> Option<Vec<u8>> {
     let records: Records = game(RECORDS);
     let hash_of: RecordHash = game(RECORD_HASH);
     let chunk: u64 = read(records(SOUND_RECORDS) + CHUNKS)?;
-    let count = (read::<u32>(chunk + CHUNK_COUNT)? as usize).min(CHUNK_NAMES_MAX);
-    let names = read_all::<u64>(read(chunk + CHUNK_NAMES)?, count)?;
-    let sound = SOUND_REFERENCE | names.iter().position(|name| *name as u32 == sound::OUTSIDE_AUDIO)? as u32;
+    let names = read(chunk + CHUNK_NAMES)?;
+    let sound = SOUND_REFERENCE | sound_index(names, (read::<u32>(chunk + CHUNK_COUNT)? as usize).min(CHUNK_NAMES_MAX))?;
     if hash_of(sound) != sound::OUTSIDE_AUDIO {
         return None;
     }
@@ -248,33 +266,56 @@ fn track_record(hash: u32) -> Option<Vec<u8>> {
     Some(TRACK_HEADER.into_iter().chain(fields.into_iter().flat_map(u32::to_le_bytes)).collect())
 }
 
+fn sound_index(names: u64, count: usize) -> Option<u32> {
+    static FOUND: std::sync::Mutex<Option<(u64, u32)>> = std::sync::Mutex::new(None);
+    let mut found = FOUND.lock().ok()?;
+    let known = found.filter(|(table, at)| *table == names && read::<u64>(names + u64::from(*at) * 8).map(|name| name as u32) == Some(sound::OUTSIDE_AUDIO));
+    if known.is_none() {
+        let at = read_all::<u64>(names, count)?.iter().position(|name| *name as u32 == sound::OUTSIDE_AUDIO)?;
+        *found = Some((names, at as u32));
+    }
+    found.map(|(_, at)| at)
+}
+
 fn plain_settings(stations: &[u64]) -> Option<Settings> {
-    let current = manager().and_then(|manager| read::<u64>(manager + CURRENT));
+    let current = read::<u64>(manager()? + CURRENT);
     stations
         .iter()
+        .skip(1)
         .filter(|station| Some(**station) != current)
         .filter_map(|station| settings_of(*station))
-        .filter(|settings| settings[SETTINGS_SPEECH] == 0)
+        .filter(|settings| settings[0] & NOT_LISTED != OFF_WHEEL && settings[0] & NOT_FOUND != HIDDEN && settings[SETTINGS_SPEECH] == 0)
         .min_by_key(|settings| settings[SETTINGS_TRACKS])
 }
 
-fn stations(manager: u64) -> Option<(Vec<u64>, u32)> {
-    let count: u32 = read(manager + COUNT)?;
-    let wheel: u32 = read(manager + WHEEL)?;
-    if !(2..=STATIONS_MAX).contains(&count) || wheel < 2 || wheel >= count {
+fn replace(manager: u64, old: &[u64], new: &[u64]) -> bool {
+    let same = old.iter().zip(new).take_while(|(old, new)| old == new).count();
+    let shorter = same.min(new.len()) as u32;
+    let wheel = read::<u32>(manager + WHEEL).unwrap_or(0);
+    let mut tail = new[same..].to_vec();
+    tail.resize(tail.len().max(old.len() - same), 0);
+    write(manager + WHEEL, wheel.min(shorter))
+        && write(manager + COUNT, shorter)
+        && write_all(manager + LIST + same as u64 * 8, &tail)
+        && write(manager + COUNT, new.len() as u32)
+}
+
+fn stations(manager: u64) -> Option<Vec<u64>> {
+    let count = read::<u32>(manager + COUNT)? as usize;
+    let wheel = read::<u32>(manager + WHEEL)? as usize;
+    if !(2..=STATIONS_MAX + 1).contains(&count) || wheel < 2 || wheel > count {
         vicehook::log(&format!("unexpected radio list: {count} stations, {wheel} on the wheel"));
         return None;
     }
-    Some((read_all(manager + LIST, count as usize)?, wheel))
+    read_all(manager + LIST, count)
 }
 
-fn decks(station: u64) -> Vec<u64> {
-    let count = read::<u32>(station + STATION_DECK_COUNT).unwrap_or(0) as usize;
-    read_all(station + STATION_DECKS, count.min(DECKS_MAX)).unwrap_or_default()
+fn in_use(manager: u64, station: u64) -> bool {
+    read(manager + CURRENT) == Some(station) || sound::is_heard(station)
 }
 
-fn hash_of(station: u64) -> Option<u32> {
-    settings_of(station).map(|settings| settings[SETTINGS_NAME])
+fn timer_of(station: u64) -> Option<u16> {
+    read(station + STATION_TIMER).filter(|timer| *timer != NO_TIMER)
 }
 
 fn settings_of(station: u64) -> Option<Settings> {
