@@ -1,45 +1,80 @@
 # ViceRadio
 
-A ViceHook plugin for GTA VI in LarpCity that adds a radio station to the wheel and plays your own music on it.
+A ViceHook plugin for GTA VI in LarpCity that adds your own radio stations to the wheel and plays your music on them.
 
-- It is a station of its own, added beside the game's: none is replaced. It has its name, logo, song titles and artists
-  on the wheel.
-- Nothing of the game's plays underneath: the station has no track, host, ad or news of the game's.
-- It is heard through the game's audio engine like any other station: the music volume applies to it, and it sounds
+- Up to 100 stations, each with its own name, logo and folders. They are stations of their own, added beside the
+  game's: none is replaced. Their names, logos, song titles and artists show on the wheel.
+- Nothing of the game's plays underneath: no track, host, ad or news of the game's.
+- They are heard through the game's audio engine like any other station: the music volume applies, and they sound
   different from inside and outside the car.
-- The station is live: it keeps playing on real time whether anyone is tuned in or not.
-- FLAC and MP3, any number of folders, scanned recursively, shuffled without repeats until every song has played.
+- Every station is live, like the game's: it keeps playing on real time whether anyone is tuned in or not. What plays
+  is worked out from the clock, so only the stations someone hears are decoded.
+- FLAC and MP3, any number of folders per station, scanned recursively, shuffled without repeats until every song has
+  played.
+- A menu in the game to make and change stations, and in co-op with ViceTwice both players hear each other's stations.
 
 ## Install
 
-It needs LarpCity with ViceHook (0.3.2 or later for the skip keys), on the Xbox Series build 1.0.2.1.
+It needs LarpCity with ViceHook 0.3.2 or later, on the Xbox Series build 1.0.2.1.
 
-Copy `viceradio.asi` and `viceradio.ttpf` (the station's logo) from the release's zip into
-`%LOCALAPPDATA%\CNF-Larp-Community\mods`, with a `viceradio.ini` next to them:
+Copy `viceradio.asi` from the release's zip into `%LOCALAPPDATA%\CNF-Larp-Community\mods`. With nothing else, a
+station called My Radio plays your Windows Music folder.
+
+## The menu
+
+Press `Home` in the game. On the left are your stations, then your friend's in co-op, then Add a station and Settings.
+On the right is the chosen station: its logo, the song playing, and what can be changed.
+
+- Arrow keys and `Enter`, `Esc` to go back or close. Once the menu is open the pad's d-pad, A and B work too.
+- Add a station: type its name, then pick a folder. It joins the wheel as soon as its songs are read.
+- For each station: Tune in (in a car), Skip this song, its name, its logo (any PNG, JPEG or BMP, cut to a square), its
+  folders (`Enter` twice on one removes it) and Add a folder. Remove this station asks once more and never touches the
+  music files.
+- Settings: the volume, sharing in co-op, and the keys.
+
+Every change is saved at once in `viceradio.ini` and applies without reloading the plugins.
+
+## viceradio.ini
+
+Next to the plugin. The menu writes it and keeps your comments; it can also be written by hand:
 
 ```ini
-folder = F:\Music
-folder = D:\More music
 volume = 0
 next = PageDown
 back = PageUp
+menu = Home
+share = yes
+folder = F:\Music
+
+[Night Drive]
+logo = F:\Pictures\night.png
+folder = F:\Synthwave
+folder = F:\Wave
 ```
 
-- `folder`: repeatable. With none, your Windows Music folder is played.
+- `folder` lines before the first `[Name]` belong to My Radio. My Radio is there when it has folders, or when no
+  station has any (then it plays your Windows Music folder).
+- `[Name]`: a station, with its repeatable `folder` and an optional `logo`. Without a logo it has ViceRadio's.
 - `volume`: in decibels, from -40 to 10, on top of the game's own music volume. 0 is the level of the game's stations.
-- `next`, `back`: skip keys, working only while you are tuned to the station. `back` restarts the song when more than
-  5 seconds in, else goes to the previous song. Key names: PageUp, PageDown, Home, End, Insert, Delete, F5 to F10.
+- `next`, `back`: skip keys, working on your own station you are tuned to. `back` restarts the song when more than 5
+  seconds in, else goes to the previous song. A skip moves that station for everyone hearing it.
+- `menu`: the key that opens the menu.
+- `share`: `yes` or `no`, whether your friend hears your stations in co-op.
+- Key names: F1 to F12, Home, End, Insert, Delete, Pause, PageUp, PageDown.
 
-Every setting is optional, and changes apply when the plugins reload.
+The plugin also keeps a `viceradio` folder next to it: the songs already read, where each station is after skips, and
+the logos made from your pictures.
 
 ### When something is wrong
 
 Look for the ViceRadio lines in `ViceHook.log`, in the same folder. It says:
 
-- which lines of `viceradio.ini` were ignored;
-- how many songs were found, and which files cannot be played;
-- `the game function at 0x... does not match this game build`: the game was updated and ViceRadio has to be too. The
-  station is not added and the game runs as if ViceRadio was not there.
+- which lines of `viceradio.ini` were ignored, and stations past 100;
+- how many songs each station has, which folders cannot be read and which files cannot be played;
+- `the game function at 0x... does not match this game build`: the game was updated and ViceRadio has to be too. No
+  station is added and the game runs as if ViceRadio was not there;
+- `the game holds no more logos`: the game takes a slot for every logo loaded until it restarts; new logos show after
+  a restart.
 
 ## Build
 
@@ -51,108 +86,107 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Install
 ```
 
 `build.ps1` makes the files to release in `target\publish`: the plugin, without your Windows user name in it, and its
-zip. `-Install` also copies them to the mods folder, even while the game runs: reload the plugins to hear the change.
+zip. `-Install` also copies it to the mods folder, even while the game runs: reload the plugins to use it.
 
-The logo is `assets\viceradio.ttpf`, a texture pool in the game's own format that the game loads itself. To change it,
-edit `assets\logo.svg`, export it as a 256x256 `assets\logo.png`, and run:
-
-```
-python tools\logo_pool.py radio_viceradio assets\logo.png assets\viceradio.ttpf
-```
-
-Without the file the station works, with no logo on the wheel.
+The default logo is `assets\logo.png` (drawn in `assets\logo.svg`), built into the plugin. Logos become texture pools
+in the game's own format, made by the plugin itself.
 
 ### The code
 
 | File | Job |
 | --- | --- |
 | `src/lib.rs` | loading, unloading and the loop that runs every frame |
-| `src/config.rs` | `viceradio.ini` |
-| `src/library.rs` | finding, shuffling and decoding the songs |
-| `src/station.rs` | the live timeline: what plays when, skips, and the audio fed by another plugin |
-| `src/api.rs` | the C interface below |
-| `src/vicehook.rs` | the ViceHook functions used |
+| `src/stations.rs` | the list of stations, the thread that reads the songs, the saved state |
+| `src/station.rs` | one station: its timetable and its audio, decoded here or fed by another plugin |
+| `src/timetable.rs` | what plays when, from the clock, the shuffle and the song lengths, and skips |
+| `src/player.rs` | the thread that decodes the stations being heard |
+| `src/library.rs` | finding, reading and decoding the songs |
+| `src/config.rs` | reading and editing `viceradio.ini` |
+| `src/logo.rs` | pictures to square logos and to the game's texture pools |
+| `src/menu.rs`, `picker.rs`, `canvas.rs`, `keys.rs` | the menu, its folder and picture picker, drawing and keys |
+| `src/share.rs`, `api.rs` | sharing stations in co-op, and the C interface below |
+| `src/vicehook.rs`, `folder.rs` | the ViceHook functions used, and where the files are |
 | `src/larp/` | everything that touches the game: no other file knows one of its addresses |
-| `src/larp/radio.rs` | adding the station to the radio and its one endless track, removing it |
-| `src/larp/sound.rs` | playing the timeline on that track |
-| `src/larp/info.rs`, `text.rs` | the logo, the station's name and the song's on the wheel |
+| `src/larp/radio.rs`, `block.rs` | putting the stations on the radio, and the memory each one lives in |
+| `src/larp/sound.rs` | playing a station's audio on its one endless track |
+| `src/larp/info.rs`, `text.rs` | logos, station names and songs on the wheel |
+| `src/larp/tune.rs` | tuning the player's car to a station |
 | `src/larp/memory.rs`, `hash.rs` | reading, writing and hooking memory, and the game's name hash |
 
-One thread decodes songs into the timeline, about 8 seconds ahead of the live point. The track uses the kind of sound
-the game has for the audio of its televisions and films, which plays from a buffer of half a second. Every frame the
-game updates the track, and ViceRadio then tops that buffer up from the timeline. The game does the rest: mixing,
-volume, effects and position.
+Each station is one block of memory the plugin keeps for the whole game session, so reloading the plugins reuses
+them. All of ViceRadio's stations share one of the game's 205 station timers, and their tracks live in their blocks,
+not in the game's pools. A track uses the kind of sound the game has for the audio of its televisions and films, which
+plays from a buffer of half a second. Every frame the game updates the track, and ViceRadio tops that buffer up from
+the station's audio, decoded about 8 seconds ahead. The game does the rest: mixing, volume, effects and position.
 
 ### After a game update
 
-The addresses are constants at the top of each file of `src/larp/`. `KNOWN`, in `radio.rs` and `sound.rs`, holds the
-first bytes of every function called, checked before anything is touched, and the log names the first that moved. The
-`*_PROLOGUE` constants do the same for the name and the logo, which the station works without. The offsets inside the
-game's structures are not checked: compare them too when the functions moved.
+The addresses are constants at the top of each file of `src/larp/`. `KNOWN`, in `radio.rs`, `sound.rs` and `tune.rs`,
+holds the first bytes of every function called, checked before anything is touched, and the log names the first that
+moved. The `*_PROLOGUE` constants do the same for the names and logos, which the stations work without. The offsets
+inside the game's structures are not checked: compare them too when the functions moved.
 
 ## ViceTwice interface
 
 C exports of `viceradio.asi`, found with `GetModuleHandleW(L"viceradio.asi")` and `GetProcAddress`. Every function can be
-called at any time from any thread; when the station is not there it returns 0 or does nothing. Audio is interleaved
-stereo signed 16-bit PCM at 48000 Hz (about 1.5 Mbit/s uncompressed: how to compress it for the network is up to the
-caller).
+called at any time from any thread; when nothing is there it returns 0 or does nothing. Audio is interleaved stereo
+signed 16-bit PCM at 48000 Hz (about 1.5 Mbit/s uncompressed: how to compress it for the network is up to the caller).
 
 ViceHook reloads every plugin at once and in no fixed order. Look the functions up when you first need them, keep
 trying while the module is missing, drop them when you unload, and never call them from a thread that outlives a reload.
 
-The station is global, like any other in the game: it plays on its own clock whether or not anyone is tuned in, and
-every car or speaker set to it plays the same moment. So the host can read and send it all the time, even with its own
-radio off, and each guest hears it from whatever is tuned to it in their game.
+Each player shares their own stations; the other one's appear after them, up to 100 in all. A station's hash is the
+same in both games, so a car tuned to it can be matched by hash (`PUSH_ENTITY_RADIO_OVERRIDE` finds ViceRadio's
+stations; `_CHANGE_ENTITY_RADIO_STATION` does not).
 
 ```c
-typedef struct {
-    uint32_t station;       /* name hash of the station: joaat("viceradio") */
-    uint32_t song;          /* counts the songs played, changes on every new song */
-    uint32_t position_ms;   /* live position in the song */
-    uint32_t duration_ms;   /* song length, 0 when unknown */
-    uint32_t source;        /* 0: the local library, 1: fed by viceradio_feed */
-    char title[128];        /* UTF-8, zero-terminated */
-    char artist[128];       /* UTF-8, zero-terminated, may be empty */
-} ViceRadioState;
-
 uint32_t viceradio_version(void);
-int32_t  viceradio_state(ViceRadioState *out);
-uint32_t viceradio_read(int16_t *out, uint32_t frames, uint64_t *cursor);
-void     viceradio_feed_begin(void);
-void     viceradio_feed_end(void);
-uint32_t viceradio_feed(const int16_t *pcm, uint32_t frames);
-void     viceradio_feed_song(const ViceRadioState *state);
-void     viceradio_skip(int32_t direction);
+uint32_t viceradio_changes(void);
+uint32_t viceradio_list(uint8_t *out, uint32_t size);
+uint32_t viceradio_part(uint64_t key, uint8_t *out, uint32_t size);
+uint32_t viceradio_read(uint32_t station, int16_t *out, uint32_t frames, uint64_t *cursor);
+
+uint32_t viceradio_join(const uint8_t *list, uint32_t size, const char *player);
+uint32_t viceradio_missing(uint64_t *out, uint32_t max);
+int32_t  viceradio_add_part(uint64_t key, const uint8_t *data, uint32_t size);
+uint32_t viceradio_wanted(uint32_t *out, uint32_t max);
+uint32_t viceradio_feed(uint32_t station, const int16_t *pcm, uint32_t frames);
+void     viceradio_leave(void);
 ```
 
-- `viceradio_version`: the interface version, now 1. It changes whenever anything here changes.
-- `viceradio_state`: fills `out` with the song playing now and returns 1, or returns 0 when nothing plays yet.
-- `viceradio_read` (host): copies up to `frames` frames of the station's live audio from `*cursor` on, moves the cursor
-  and returns the frames copied. It never reads past the live point, so calling it regularly streams in real time. Start
-  with `*cursor = 0`: the first read begins 200 ms before live. A cursor that fell out of the kept audio (about 8
-  seconds) jumps there too.
-- `viceradio_feed_begin` / `viceradio_feed_end` (guest): while fed, the local library is idle and the station plays only
-  what is fed; the skip keys do nothing. Both take effect at once and calling one twice is harmless. Call
-  `viceradio_feed_end` when the link drops or your plugin unloads, else the station stays silent.
-- `viceradio_feed` (guest): queues `frames` frames received from the host and returns the frames taken: all of them, or
-  0 when not fed or when more than 8 seconds are already waiting. Fed audio is heard about 750 ms after it arrives: 250
-  ms absorb the network's jitter and 500 ms are the game's buffer. A gap in the feed plays as silence, then the 250 ms
-  build up again.
-- `viceradio_feed_song` (guest): the state the host reported, for the audio fed after it. `song`, `title`, `artist`,
-  `duration_ms` and `position_ms` are used, so a guest who joins mid-song has the right position.
-- `viceradio_skip`: next song (1) or back (-1), as the keys do. Ignored while fed.
+- `viceradio_version`: the interface version, now 2. It changes whenever anything here changes.
+- `viceradio_changes`: a counter that moves whenever the list to share changes (a station added, renamed, skipped,
+  new songs, sharing turned off). Send a new list when it moves.
+- `viceradio_list`: the list of your stations to send, a few hundred bytes. Returns its size and copies it only when
+  `size` is enough, so call it once with `out` null to learn the size. Empty of stations when sharing is off.
+- `viceradio_part`: a logo or a song list of your stations, by the key the other side asked for. Same rule for the
+  size; 0 for an unknown key.
+- `viceradio_read`: up to `frames` frames of your station's live audio from `*cursor` on; moves the cursor and returns
+  the frames copied. It never reads past the live point, so calling it regularly streams in real time. Start with
+  `*cursor = 0`: the first read begins 200 ms before live. Reading a station starts decoding it, whether or not you
+  listen to it, and it stops a few seconds after the reads stop.
+- `viceradio_join`: the list received from the other player, with their name. Their stations come on the radio once
+  their song lists arrive. Call it again with each new list. Returns how many stations it holds.
+- `viceradio_missing`: the keys of the logos and song lists still needed: ask the other side for them with
+  `viceradio_part` and pass each to `viceradio_add_part`, which checks it and returns 1 when taken. Parts are kept
+  by their content, so a part already received is never asked again.
+- `viceradio_wanted`: the hashes of the other player's stations someone hears here: ask the other side to
+  `viceradio_read` them and send the audio.
+- `viceradio_feed`: queues audio received for one of the other player's stations and returns the frames taken: all of
+  them, or 0 when more than 8 seconds are already waiting. Fed audio is heard about 750 ms after it arrives: 250 ms
+  absorb the network's jitter and 500 ms are the game's buffer.
+- `viceradio_leave`: the other player is gone; their stations leave the wheel (one being listened to goes silent and
+  leaves once nobody hears it).
 
 ### A session
 
-The station is the host's for everyone. The guest needs ViceRadio installed, but no music.
+- Both sides: send `viceradio_list` when the session starts and whenever `viceradio_changes` moves; pass what arrives
+  to `viceradio_join`. Answer the keys of `viceradio_missing` with `viceradio_part`.
+- Every 20 ms or so, each side sends the stations of the other side's `viceradio_wanted`, read with one cursor per
+  station, and passes what arrives to `viceradio_feed`.
+- When the session ends or your plugin unloads: `viceradio_leave`.
 
-- Host, every 20 ms or so, whatever the host is listening to: `viceradio_read` with one cursor and send the audio. Send
-  `viceradio_state` when `song` changes, and to each guest who joins.
-- Guest: `viceradio_feed_begin` when the session starts, `viceradio_feed_song` for each state and `viceradio_feed` for
-  each piece of audio as they arrive, in order, `viceradio_feed_end` when it ends.
-- Which car is tuned to the station needs nothing from here: its hash, `joaat("viceradio")`, is the same on every PC and
-  works with the game's own radio natives. Do not force a track or a time on it as with the game's stations: it has
-  one endless track, and the feed already keeps everyone in step.
+Only the owner of a station can skip its songs; the other player hears the skip with the next list.
 
 ## License
 
