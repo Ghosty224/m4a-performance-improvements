@@ -48,6 +48,7 @@ const AHEAD: u64 = 8 * RATE;
 const BEHIND: u64 = 8 * RATE;
 const RESTART_AFTER: u64 = 5 * RATE;
 const DRIFT: u64 = RATE;
+const LEAD: u64 = RATE / 10;
 const FEED_DELAY: u64 = RATE / 4;
 const READ_FROM: u64 = RATE / 5;
 
@@ -276,8 +277,9 @@ impl Timeline {
     }
 
     fn fill(&mut self, stream: u32, live: u64, out: &mut [i16]) {
-        let from = self.listener.filter(|(listener, at)| *listener == stream && at.abs_diff(live) < DRIFT).map_or(live, |(_, at)| at);
         let frames = (out.len() / CHANNELS) as u64;
+        let in_step = live.saturating_sub(DRIFT)..live + LEAD;
+        let from = self.listener.filter(|(listener, at)| *listener == stream && in_step.contains(at)).map_or(live.saturating_sub(frames), |(_, at)| at);
         self.listener = Some((stream, from + frames));
         out.fill(0);
         let early = self.start.saturating_sub(from).min(frames);
@@ -357,9 +359,9 @@ mod tests {
     #[test]
     fn a_new_stream_joins_live_and_then_reads_on_without_gaps() {
         let mut timeline = playing(&ramp(0, 10_000));
-        assert_eq!(fill(&mut timeline, 1, 100, 2), [100, -100, 101, -101]);
-        assert_eq!(fill(&mut timeline, 1, 110, 2), [102, -102, 103, -103]);
-        assert_eq!(fill(&mut timeline, 2, 500, 1), [500, -500]);
+        assert_eq!(fill(&mut timeline, 1, 100, 2), [98, -98, 99, -99]);
+        assert_eq!(fill(&mut timeline, 1, 110, 2), [100, -100, 101, -101]);
+        assert_eq!(fill(&mut timeline, 2, 500, 1), [499, -499]);
     }
 
     #[test]
@@ -374,7 +376,7 @@ mod tests {
         let mut timeline = Timeline::default();
         timeline.begin(Song { first: 100, ..Song::default() });
         timeline.push(&[5; 4], 100);
-        assert_eq!(fill(&mut timeline, 1, 99, 4), [0, 0, 5, 5, 5, 5, 0, 0]);
+        assert_eq!(fill(&mut timeline, 1, 103, 4), [0, 0, 5, 5, 5, 5, 0, 0]);
     }
 
     #[test]
@@ -393,7 +395,7 @@ mod tests {
         timeline.cut(400);
         timeline.begin(Song { number: 2, first: 400, ..Song::default() });
         timeline.push(&[9; 20], 400);
-        assert_eq!(fill(&mut timeline, 1, 399, 2), [399, -399, 9, 9]);
+        assert_eq!(fill(&mut timeline, 1, 401, 2), [399, -399, 9, 9]);
         assert_eq!(timeline.songs.iter().map(|song| (song.number, song.frames)).collect::<Vec<_>>(), [(1, 400), (2, 10)]);
     }
 
@@ -408,9 +410,26 @@ mod tests {
     fn fed_audio_plays_shortly_after_it_arrives() {
         let mut timeline = Timeline::default();
         timeline.feed(&ramp(1, 100), 1000);
-        assert_eq!(fill(&mut timeline, 1, 1000 + FEED_DELAY, 2), [1, -1, 2, -2]);
+        assert_eq!(fill(&mut timeline, 1, 1002 + FEED_DELAY, 2), [1, -1, 2, -2]);
         timeline.feed(&ramp(101, 10), 1050 + FEED_DELAY);
         assert_eq!(timeline.end(), 1110 + FEED_DELAY);
+    }
+
+    #[test]
+    fn a_player_that_buffers_ahead_never_outruns_the_feed() {
+        let step = RATE / 50;
+        let buffered = RATE / 2;
+        let mut timeline = Timeline::default();
+        let mut heard = Vec::new();
+        for tick in 0..200 {
+            let live = 10 * RATE + tick * step;
+            assert!(timeline.feed(&vec![1; step as usize * CHANNELS], live));
+            let frames = if tick == 50 { buffered } else { step };
+            if tick >= 50 {
+                heard.extend(fill(&mut timeline, 1, live, frames as usize));
+            }
+        }
+        assert!(heard.iter().all(|sample| *sample == 1));
     }
 
     #[test]
