@@ -201,7 +201,8 @@ impl Radio {
                 vicehook::log("the station of an older ViceRadio is still there: restart the game");
                 return None;
             }
-            vicehook::log(&format!("station {name} kept from the last load"));
+            let refreshed = track_record(hash).is_some_and(|track| write(station + TRACK_AT, &track));
+            vicehook::log(&format!("station {name} kept from the last load, track refreshed {refreshed}"));
             present(manager, hash, title);
             return Some(Radio { manager, station });
         }
