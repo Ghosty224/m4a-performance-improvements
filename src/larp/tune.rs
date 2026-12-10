@@ -34,9 +34,9 @@ pub const KNOWN: [Signature; 5] = [
 ];
 
 pub fn tune_in(hash: u32) -> bool {
-    let [ped, scene] = vicehook::native(PLAYER, &[]);
-    let vehicle = vicehook::native(VEHICLE_OF, &[ped, scene, NO]);
-    let Some(station) = station_of(hash).filter(|_| ped != 0 && vehicle[0] != 0) else {
+    let ped = vicehook::native(PLAYER, &[]);
+    let vehicle = vicehook::native(VEHICLE_OF, &[ped[0], ped[1], NO]);
+    let Some(station) = station_of(hash).filter(|_| ped != [0; 2] && vehicle != [0; 2]) else {
         return false;
     };
     vicehook::native(RADIO_ON, &[vehicle[0], vehicle[1], YES]);
