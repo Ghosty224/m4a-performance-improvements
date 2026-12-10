@@ -2,11 +2,12 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use image::{ImageFormat, ImageReader, Limits, RgbImage};
+use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 
 use crate::vicehook;
 
 type Color = [u8; 3];
+type Pixel = [u8; 4];
 
 pub const SIZE: u32 = 256;
 pub const BYTES_MAX: usize = 512 * 1024;
@@ -22,7 +23,6 @@ const TILE_BLOCKS: usize = 16;
 const TILE_BITS_X: [usize; 4] = [6, 7, 9, 11];
 const TILE_BITS_Y: [usize; 4] = [4, 5, 8, 10];
 const BC3: u32 = 77;
-const OPAQUE: [u8; 8] = [0xff, 0xff, 0, 0, 0, 0, 0, 0];
 const LISTING_VERSION: u32 = 634;
 const CHUNK_ALIGN: usize = 256;
 const COMPRESSED: u64 = 8;
@@ -99,27 +99,25 @@ fn square(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(png.into_inner())
 }
 
-fn decode(bytes: &[u8]) -> Option<RgbImage> {
+fn decode(bytes: &[u8]) -> Option<RgbaImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = Limits::default();
     (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(PIXELS_MAX), Some(PIXELS_MAX), Some(DECODED_MAX));
     reader.limits(limits);
     let mut image = reader.decode().ok()?.into_rgba8();
     for pixel in image.pixels_mut() {
-        let [.., alpha] = pixel.0;
-        pixel.0 = pixel.0.map(|value| (u16::from(value) * u16::from(alpha) / 255) as u8);
+        let [red, green, blue, alpha] = pixel.0;
+        let [red, green, blue] = [red, green, blue].map(|value| (u16::from(value) * u16::from(alpha) / 255) as u8);
+        pixel.0 = [red, green, blue, alpha];
     }
     let (width, height) = image.dimensions();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(RgbImage::from_fn(width, height, |x, y| image::Rgb([0, 1, 2].map(|at| image.get_pixel(x, y).0[at]))))
+    (width != 0 && height != 0).then_some(image)
 }
 
 fn stamp(source: &Path) -> Option<u64> {
     let file = std::fs::metadata(source).ok()?;
     let modified = file.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    Some(hash(format!("{}|{}|{}", source.display(), file.len(), modified.as_millis()).as_bytes()))
+    Some(hash(format!("{}|{}|{}|alpha", source.display(), file.len(), modified.as_millis()).as_bytes()))
 }
 
 fn pool(texture: u64, pixels: &[u8]) -> Option<Vec<u8>> {
@@ -152,21 +150,22 @@ fn chunk(offset: usize, codec: u64, address: usize, pad: usize) -> u64 {
     (offset / CHUNK_ALIGN) as u64 | codec << 26 | ((address / PAGE) as u64) << 30 | (pad as u64) << 52
 }
 
-fn pixels(image: &RgbImage) -> Vec<u8> {
+fn pixels(image: &RgbaImage) -> Vec<u8> {
     let mut out = vec![0; PIXELS];
     for y in 0..BLOCKS {
         for x in 0..BLOCKS {
             let spread = |value: usize, bits: [usize; 4]| bits.iter().enumerate().map(|(bit, to)| (value >> bit & 1) << to).sum::<usize>();
             let tile = y / TILE_BLOCKS * (BLOCKS / TILE_BLOCKS) + x / TILE_BLOCKS;
             let at = tile * PAGE + spread(x, TILE_BITS_X) + spread(y, TILE_BITS_Y);
-            let colors = std::array::from_fn(|i| image.get_pixel((x * 4 + i % 4) as u32, (y * 4 + i / 4) as u32).0);
-            out[at..at + BLOCK_BYTES].copy_from_slice(&bc3(&colors));
+            let pixels = std::array::from_fn(|i| image.get_pixel((x * 4 + i % 4) as u32, (y * 4 + i / 4) as u32).0);
+            out[at..at + BLOCK_BYTES].copy_from_slice(&bc3(&pixels));
         }
     }
     out
 }
 
-fn bc3(colors: &[Color; 16]) -> [u8; BLOCK_BYTES] {
+fn bc3(pixels: &[Pixel; 16]) -> [u8; BLOCK_BYTES] {
+    let colors: [Color; 16] = pixels.map(|[red, green, blue, _]| [red, green, blue]);
     let mut ends = (colors[0], colors[0]);
     for (at, color) in colors.iter().enumerate() {
         for other in &colors[at + 1..] {
@@ -181,10 +180,24 @@ fn bc3(colors: &[Color; 16]) -> [u8; BLOCK_BYTES] {
     let nearest = |color: &Color| (0..4).min_by_key(|at| distance(*color, palette[*at as usize])).unwrap_or(0u32);
     let indices = colors.iter().enumerate().fold(0, |indices, (at, color)| indices | nearest(color) << (2 * at));
     let mut block = [0; BLOCK_BYTES];
-    block[..8].copy_from_slice(&OPAQUE);
+    block[..8].copy_from_slice(&alpha_block(&pixels.map(|[.., alpha]| alpha)));
     block[8..10].copy_from_slice(&high.to_le_bytes());
     block[10..12].copy_from_slice(&low.to_le_bytes());
     block[12..].copy_from_slice(&indices.to_le_bytes());
+    block
+}
+
+fn alpha_block(alphas: &[u8; 16]) -> [u8; 8] {
+    let (high, low) = (alphas.iter().copied().max().unwrap_or(u8::MAX), alphas.iter().copied().min().unwrap_or(u8::MAX));
+    let palette: [u8; 8] = std::array::from_fn(|at| match at {
+        0 => high,
+        1 => low,
+        _ => ((8 - at as u16) * u16::from(high) + (at as u16 - 1) * u16::from(low)).div_ceil(7) as u8,
+    });
+    let nearest = |alpha: u8| (0..8u64).min_by_key(|at| palette[*at as usize].abs_diff(alpha)).unwrap_or(0);
+    let indices = alphas.iter().enumerate().fold(0u64, |indices, (at, alpha)| indices | nearest(*alpha) << (3 * at));
+    let mut block = [high, low, 0, 0, 0, 0, 0, 0];
+    block[2..].copy_from_slice(&indices.to_le_bytes()[..6]);
     block
 }
 
@@ -251,9 +264,22 @@ mod tests {
     }
 
     #[test]
+    fn a_block_keeps_its_transparency() {
+        assert_eq!(alpha_block(&[255; 16]), [255, 255, 0, 0, 0, 0, 0, 0]);
+        let mut alphas = [255; 16];
+        alphas[..4].copy_from_slice(&[0, 0, 128, 0]);
+        let block = alpha_block(&alphas);
+        assert_eq!(block[..2], [255, 0]);
+        let indices = u64::from_le_bytes([block[2], block[3], block[4], block[5], block[6], block[7], 0, 0]);
+        let index = |at: usize| indices >> (3 * at) & 7;
+        assert_eq!([index(0), index(1), index(3), index(4), index(15)], [1, 1, 1, 0, 0]);
+        assert!(matches!(index(2), 4 | 5));
+    }
+
+    #[test]
     fn any_image_becomes_a_square_one() {
         let mut bytes = Cursor::new(Vec::new());
-        RgbImage::from_pixel(300, 100, image::Rgb([200, 10, 10])).write_to(&mut bytes, ImageFormat::Bmp).unwrap();
+        image::RgbImage::from_pixel(300, 100, image::Rgb([200, 10, 10])).write_to(&mut bytes, ImageFormat::Bmp).unwrap();
         let png = square(&bytes.into_inner()).unwrap();
         let folder = std::env::temp_dir().join("viceradio-logo-test");
         std::fs::create_dir_all(&folder).unwrap();
