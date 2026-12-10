@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::hash::{exact_hash, name_hash};
+use super::hash::name_hash;
 use super::memory::{allocate_code, function, game, hook, image, patch_code, read, read_all, write_all};
 use crate::vicehook;
 
@@ -11,7 +11,7 @@ struct Slot {
     entry: AtomicU64,
 }
 
-pub const TEXT_ID: u32 = 1_986_622_309;
+pub const SONG_IDS: [u32; 2] = [1_986_622_309, 1_986_622_310];
 
 const FIND: u64 = 0x0375_80D0;
 const FIND_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78];
@@ -30,11 +30,12 @@ static TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
 static TEXTS: AtomicU64 = AtomicU64::new(0);
 static SLOTS: [Slot; 8] = [const { Slot { hash: AtomicU32::new(0), entry: AtomicU64::new(0) } }; 8];
 
-pub fn show_song(title: &str, artist: &str) -> bool {
-    [("S", title), ("A", artist)].iter().all(|(suffix, text)| {
-        let label = format!("{TEXT_ID}{suffix}");
-        show(name_hash(&label), text) && show(exact_hash(&label), text)
-    })
+pub fn show_song(id: u32, title: &str, artist: &str) -> bool {
+    show(name_hash(&format!("{id}S")), title) && show(name_hash(&format!("{id}A")), artist)
+}
+
+pub fn next_song_id(shown: u32) -> u32 {
+    if shown == SONG_IDS[0] { SONG_IDS[1] } else { SONG_IDS[0] }
 }
 
 pub fn show_name(name: &str) -> bool {
@@ -42,7 +43,7 @@ pub fn show_name(name: &str) -> bool {
 }
 
 pub fn name_label() -> u32 {
-    name_hash(&format!("{TEXT_ID}N"))
+    name_hash(&format!("{}N", SONG_IDS[0]))
 }
 
 pub fn unhook() {
@@ -108,4 +109,16 @@ fn texts() -> Option<u64> {
     }
     TEXTS.store(texts, Ordering::SeqCst);
     Some(texts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_songs_in_a_row_never_share_a_label() {
+        for shown in [0, SONG_IDS[0], SONG_IDS[1]] {
+            assert_ne!(next_song_id(shown), shown);
+        }
+    }
 }

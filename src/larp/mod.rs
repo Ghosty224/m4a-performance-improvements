@@ -46,4 +46,3 @@ fn called_by_game<R>(run: impl FnOnce() -> R) -> R {
 pub use hash::name_hash;
 pub use radio::Radio;
 pub use sound::Fill;
-pub use text::show_song;

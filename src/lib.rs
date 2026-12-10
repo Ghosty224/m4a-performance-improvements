@@ -106,7 +106,7 @@ extern "C" fn run() {
         }
         skip_songs(&station, &config, tuned);
         if let Some(song) = station.now_playing().filter(|song| (song.number, &song.title) != (shown.number, &shown.title)) {
-            larp::show_song(&song.title, &song.artist);
+            radio.show_song(&song.title, &song.artist);
             if tuned {
                 vicehook::notify(&describe(&song));
             }

@@ -57,6 +57,7 @@ const DECK_ADD: u64 = 0x0245_E150;
 const DECK_REQUEST_INIT: u64 = 0x009B_2EC0;
 const DECK_TITLE_COUNT: u64 = 0xb8;
 const DECK_TITLES: u64 = 0xc0;
+const TITLE_ID: u64 = 0x4;
 const DECK_LENGTH: u64 = 0x350;
 const ENDLESS: f64 = 1_000_000.0;
 const REQUEST_CATEGORY: usize = 2;
@@ -120,6 +121,17 @@ impl Radio {
         if !sound::take_over(deck, self.station, volume) && !WARNED.swap(true, Ordering::Relaxed) {
             vicehook::log(&format!("cannot play on deck {deck:#x}"));
         }
+    }
+
+    pub fn show_song(&self, title: &str, artist: &str) -> bool {
+        let Some(titles) = decks(self.station).first().and_then(|deck| read::<u64>(deck + DECK_TITLES)).filter(|titles| *titles != 0) else {
+            return false;
+        };
+        let Some(shown) = read(titles + TITLE_ID) else {
+            return false;
+        };
+        let id = text::next_song_id(shown);
+        text::show_song(id, title, artist) && write(titles + TITLE_ID, id)
     }
 
     pub fn show_logo(&self, pool: &Path) -> bool {
@@ -215,7 +227,7 @@ fn add_deck(station: u64) -> Option<u64> {
     write(deck + DECK_LENGTH, ENDLESS);
     let titles = allocate(8, 8);
     if titles != 0 && read(deck + DECK_TITLES) == Some(0u64) {
-        write_all(titles, &[0, text::TEXT_ID]);
+        write_all(titles, &[0, text::SONG_IDS[0]]);
         write(deck + DECK_TITLES, titles);
         write_all(deck + DECK_TITLE_COUNT, &[1u32, 1]);
     }
