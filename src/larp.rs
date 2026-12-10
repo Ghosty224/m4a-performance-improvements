@@ -24,6 +24,7 @@ type Record = extern "system" fn(u64, u32, u32) -> u64;
 type SourceOf = extern "system" fn(u16) -> u64;
 type SoundSlot = extern "system" fn(u8, u16) -> u64;
 type Single = extern "system" fn(u64) -> u64;
+type CategoryFind = extern "system" fn(u32) -> u64;
 type SoundTag = extern "system" fn(*mut SoundSetup, u32);
 type SoundCreate = extern "system" fn(u64, u32, u64, *mut SoundSetup);
 
@@ -93,6 +94,7 @@ const DECK_STATION: u64 = 0x78;
 const DECK_PLAY: u64 = 0x94;
 const DECK_PLAYING: u32 = 2;
 const DECK_BUS: u64 = 0x9c;
+const DECK_VOLUME: u64 = 0x210;
 const DECK_LOCK: u64 = 0x2d0;
 const DECK_CATEGORY: u64 = 0x2f0;
 const DECK_RECORD: u64 = 0x2f8;
@@ -116,6 +118,9 @@ const REFERENCE: u32 = 0x0018_0000;
 const REFERENCE_MAX: usize = 0x8_0000;
 const OUTSIDE_AUDIO: u32 = 0xE32D_8E20;
 const OUTSIDE_AUDIO_KIND: u32 = 0x21;
+const OUTSIDE_AUDIO_GAIN: f32 = 10.0;
+const CATEGORY_FIND: u64 = 0x0520_AEF0;
+const SONG_VOLUME_CATEGORY: u32 = 0x44E2_1C90;
 
 const STATION_ID: u64 = 0x8;
 const STATION_BUS: u64 = 0x61c;
@@ -158,7 +163,8 @@ const RING_STEP: u32 = 1024;
 const RATE: u32 = 48_000;
 const FRAME: u32 = 4;
 
-const KNOWN: [(u64, [u8; 8]); 21] = [
+const KNOWN: [(u64, [u8; 8]); 22] = [
+    (CATEGORY_FIND, [0x56, 0x31, 0xc0, 0x85, 0xc9, 0x74, 0x4b, 0x8b]),
     (STATION_CONSTRUCT, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
     (STATION_INIT, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
     (DECK_ADD, [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83]),
@@ -284,7 +290,7 @@ impl Radio {
         Some(Radio { manager, station })
     }
 
-    pub fn play(&self) {
+    pub fn play(&self, volume: f32) {
         let base = BASE.load(Ordering::SeqCst);
         let ours = self.station + VTABLE_AT;
         let decks = items(self.station);
@@ -301,7 +307,7 @@ impl Radio {
         table[DECK_PREPARE] = deck_prepare as *const () as u64;
         table[DECK_UPDATE] = deck_update as *const () as u64;
         let bytes: Vec<u8> = table.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let ok = write(ours, &bytes) && write(deck, &ours.to_le_bytes());
+        let ok = write(deck + DECK_VOLUME, &(volume - OUTSIDE_AUDIO_GAIN).to_le_bytes()) && write(ours, &bytes) && write(deck, &ours.to_le_bytes());
         vicehook::log(&format!("deck {deck:#x} playing our audio, ok {ok}"));
     }
 
@@ -591,6 +597,7 @@ fn create_sound(deck: u64) {
     }
     let lock: Single = unsafe { std::mem::transmute(base + LOCK) };
     let unlock: Single = unsafe { std::mem::transmute(base + UNLOCK) };
+    let find: CategoryFind = unsafe { std::mem::transmute(base + CATEGORY_FIND) };
     let init: Single = unsafe { std::mem::transmute(base + SETUP_INIT) };
     let tag: SoundTag = unsafe { std::mem::transmute(base + SETUP_TAG) };
     let create: SoundCreate = unsafe { std::mem::transmute(base + SOUND_CREATE) };
@@ -600,6 +607,7 @@ fn create_sound(deck: u64) {
     lock(deck + DECK_LOCK);
     init(at as u64);
     setup.0[0x14c..0x150].copy_from_slice(&(-100f32).to_le_bytes());
+    setup.0[0x2e0..0x2e8].copy_from_slice(&find(SONG_VOLUME_CATEGORY).to_le_bytes());
     setup.0[0x308..0x30c].copy_from_slice(&2u32.to_le_bytes());
     setup.0[0x384..0x386].copy_from_slice(&(id as u16).to_le_bytes());
     setup.0[0x391] = context as u8;

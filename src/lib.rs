@@ -97,7 +97,7 @@ extern "C" fn script_main() {
         let Some(ours) = radio.as_ref() else {
             continue;
         };
-        ours.play();
+        ours.play(config.volume);
         let tuned = larp::current_station() == ours.station;
         let keys = std::mem::take(&mut *KEYS.lock().unwrap_or_else(|e| e.into_inner()));
         if tuned && !station.fed() {
