@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <circle cx="128" cy="128" r="120" fill="#303030"/>
   <g fill="#e0e0e0">
-    <ellipse cx="91" cy="174" rx="22" ry="15" transform="rotate(-20 91 174)"/>
-    <ellipse cx="163" cy="158" rx="22" ry="15" transform="rotate(-20 163 158)"/>
-    <rect x="105" y="88" width="9" height="82"/>
-    <rect x="177" y="72" width="9" height="82"/>
-    <polygon points="105,82 186,66 186,86 105,102"/>
+    <ellipse cx="91.5" cy="165.1" rx="22" ry="15" transform="rotate(-20 91.5 165.1)"/>
+    <ellipse cx="163.5" cy="165.1" rx="22" ry="15" transform="rotate(-20 163.5 165.1)"/>
+    <rect x="105.5" y="73.1" width="9" height="88"/>
+    <rect x="177.5" y="73.1" width="9" height="88"/>
+    <rect x="105.5" y="73.1" width="81" height="20"/>
   </g>
 </svg>
