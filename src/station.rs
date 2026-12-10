@@ -30,6 +30,7 @@ pub struct Song {
     pub title: String,
     pub artist: String,
     pub first: u64,
+    pub offset: u64,
     pub frames: u64,
     pub length: u64,
 }
@@ -100,27 +101,33 @@ impl Station {
     }
 
     pub fn feed_begin(&self) {
-        self.fed.store(true, Ordering::SeqCst);
+        self.switch(true);
     }
 
     pub fn feed_end(&self) {
-        self.fed.store(false, Ordering::SeqCst);
+        self.switch(false);
     }
 
-    pub fn feed(&self, pcm: &[i16]) {
+    pub fn feed(&self, pcm: &[i16]) -> bool {
         let chunk: Vec<f32> = pcm.iter().map(|s| f32::from(*s) / 32768.0).collect();
         let live = self.live();
-        if let Ok(mut timeline) = self.timeline.lock() {
-            timeline.feed(&chunk, live);
-        }
+        let Ok(mut timeline) = self.timeline.lock() else {
+            return false;
+        };
+        self.fed() && timeline.feed(&chunk, live)
     }
 
     pub fn feed_song(&self, mut song: Song) {
         let live = self.live();
-        if let Ok(mut timeline) = self.timeline.lock() {
-            song.first = timeline.end().max(live + FEED_DELAY);
-            timeline.begin(song);
+        let Ok(mut timeline) = self.timeline.lock() else {
+            return;
+        };
+        if !self.fed() {
+            return;
         }
+        let end = timeline.end();
+        song.first = if end > live { end } else { live + FEED_DELAY };
+        timeline.begin(song);
     }
 
     pub fn read(&self, cursor: u64, frames: usize, put: impl FnMut(usize, f32, f32)) -> (u64, usize) {
@@ -139,21 +146,47 @@ impl Station {
         timeline.fill(voice, live, frames, put);
     }
 
+    fn switch(&self, fed: bool) {
+        let live = self.live();
+        let Ok(mut timeline) = self.timeline.lock() else {
+            return;
+        };
+        if self.fed.swap(fed, Ordering::SeqCst) == fed {
+            return;
+        }
+        self.skip.store(0, Ordering::SeqCst);
+        timeline.cut(live);
+        timeline.songs.clear();
+    }
+
+    fn write(&self, change: impl FnOnce(&mut Timeline)) -> bool {
+        let Ok(mut timeline) = self.timeline.lock() else {
+            return false;
+        };
+        if self.fed() {
+            return false;
+        }
+        change(&mut timeline);
+        true
+    }
+
     fn run(&self, mut playlist: Playlist) {
         if playlist.is_empty() {
             crate::vicehook::log("no music found in the configured folders");
             return;
         }
         let mut next_first = self.live();
+        let mut number = 0;
         while !self.stop.load(Ordering::SeqCst) {
             if self.fed() {
                 std::thread::sleep(Duration::from_millis(100));
                 next_first = self.live();
                 continue;
             }
-            let Some((number, path)) = playlist.next() else {
+            let Some(path) = playlist.next() else {
                 return;
             };
+            number += 1;
             next_first = next_first.max(self.live());
             match self.play(number, &path, next_first) {
                 Played::Ended(end) => next_first = end,
@@ -182,8 +215,9 @@ impl Station {
         let Some(mut decoder) = Decoder::open(path) else {
             return Played::Failed;
         };
-        if let Ok(mut timeline) = self.timeline.lock() {
-            timeline.begin(Song { number, path: path.to_path_buf(), title: decoder.title.clone(), artist: decoder.artist.clone(), first, frames: 0, length: decoder.length });
+        let song = Song { number, path: path.to_path_buf(), title: decoder.title.clone(), artist: decoder.artist.clone(), first, length: decoder.length, ..Song::default() };
+        if !self.write(|t| t.begin(song)) {
+            return Played::Ended(self.live());
         }
         let mut written = 0u64;
         loop {
@@ -191,18 +225,12 @@ impl Station {
                 return Played::Ended(first + written);
             }
             if self.fed() {
-                let at = self.live();
-                if let Ok(mut timeline) = self.timeline.lock() {
-                    timeline.cut(at);
-                }
-                return Played::Ended(at);
+                return Played::Ended(self.live());
             }
             let direction = self.skip.swap(0, Ordering::SeqCst);
             if direction != 0 {
                 let at = self.live();
-                if let Ok(mut timeline) = self.timeline.lock() {
-                    timeline.cut(at);
-                }
+                self.write(|t| t.cut(at));
                 return Played::Skipped(direction, at);
             }
             let live = self.live();
@@ -211,15 +239,11 @@ impl Station {
                 continue;
             }
             let Some(chunk) = decoder.next() else {
-                if let Ok(mut timeline) = self.timeline.lock() {
-                    timeline.finish(first + written);
-                }
+                self.write(|t| t.finish(first + written));
                 return if written == 0 { Played::Failed } else { Played::Ended(first + written) };
             };
             written += (chunk.len() / CHANNELS) as u64;
-            if let Ok(mut timeline) = self.timeline.lock() {
-                timeline.push(&chunk, live);
-            }
+            self.write(|t| t.push(&chunk, live));
         }
     }
 }
@@ -235,10 +259,10 @@ impl Timeline {
         self.start + (self.samples.len() / CHANNELS) as u64
     }
 
-    fn feed(&mut self, chunk: &[f32], live: u64) {
+    fn feed(&mut self, chunk: &[f32], live: u64) -> bool {
         let end = self.end();
         if end > live + AHEAD {
-            return;
+            return false;
         }
         if end < live {
             if self.samples.is_empty() {
@@ -248,6 +272,7 @@ impl Timeline {
             }
         }
         self.push(chunk, live);
+        true
     }
 
     fn read(&self, cursor: u64, live: u64, frames: usize, mut put: impl FnMut(usize, f32, f32)) -> (u64, usize) {
@@ -364,7 +389,7 @@ impl Playlist {
         self.paths.is_empty()
     }
 
-    pub fn next(&mut self) -> Option<(u32, PathBuf)> {
+    pub fn next(&mut self) -> Option<PathBuf> {
         if self.paths.is_empty() {
             return None;
         }
@@ -377,7 +402,7 @@ impl Playlist {
         }
         let index = self.order[self.at];
         self.at += 1;
-        Some((index as u32 + 1, self.paths[index].clone()))
+        Some(self.paths[index].clone())
     }
 
     pub fn back(&mut self, restart: bool) {
@@ -521,9 +546,9 @@ mod tests {
     fn a_playlist_plays_every_song_once_before_repeating() {
         let paths: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("{i}.flac"))).collect();
         let mut playlist = Playlist::new(paths, 42);
-        let mut first: Vec<u32> = (0..5).map(|_| playlist.next().unwrap().0).collect();
+        let mut first: Vec<PathBuf> = (0..5).map(|_| playlist.next().unwrap()).collect();
         first.sort();
-        assert_eq!(first, vec![1, 2, 3, 4, 5]);
+        assert_eq!(first, playlist.paths);
     }
 
     #[test]
@@ -589,5 +614,55 @@ mod tests {
         assert_eq!(read(&mut timeline, 1, 398, 2), vec![398.0, -398.0, 399.0, -399.0]);
         assert_eq!(read(&mut timeline, 1, 400, 2), vec![9.0; 4]);
         assert_eq!(timeline.songs.iter().map(|s| (s.number, s.frames)).collect::<Vec<_>>(), vec![(1, 400), (2, 10)]);
+    }
+
+    fn station() -> Station {
+        Station { timeline: Mutex::new(Timeline::default()), epoch: Instant::now() - Duration::from_secs(60), skip: AtomicI32::new(0), stop: AtomicBool::new(false), fed: AtomicBool::new(false), finished: AtomicBool::new(false) }
+    }
+
+    fn fed(number: u32, offset: u64) -> Song {
+        Song { number, offset, title: format!("host song {number}"), ..Song::default() }
+    }
+
+    #[test]
+    fn what_the_host_sends_right_after_the_feed_begins_is_kept() {
+        let guest = station();
+        let live = guest.live();
+        assert!(guest.write(|t| {
+            t.begin(Song { number: 9, first: live, ..Song::default() });
+            t.push(&ramp(0, AHEAD), live);
+        }));
+        guest.feed_begin();
+        guest.feed_song(fed(1, 30 * RATE));
+        assert!(guest.feed(&[100; 960]));
+        assert!(!guest.write(|t| t.push(&[0.5; 960], live)));
+        let timeline = guest.timeline.lock().unwrap();
+        assert_eq!(timeline.songs.iter().map(|s| (s.number, s.offset, s.frames)).collect::<Vec<_>>(), vec![(1, 30 * RATE, 480)]);
+        assert!(timeline.songs[0].first < live + RATE);
+    }
+
+    #[test]
+    fn a_song_change_in_the_feed_adds_no_silence() {
+        let guest = station();
+        guest.feed_begin();
+        guest.feed_song(fed(1, 0));
+        assert!(guest.feed(&[100; 9600]));
+        let end = guest.timeline.lock().unwrap().end();
+        guest.feed_song(fed(2, 0));
+        assert!(guest.feed(&[200; 960]));
+        let timeline = guest.timeline.lock().unwrap();
+        assert_eq!((timeline.songs[1].first, timeline.end()), (end, end + 480));
+    }
+
+    #[test]
+    fn a_full_or_ended_feed_takes_nothing() {
+        let guest = station();
+        assert!(!guest.feed(&[1; 960]));
+        guest.feed_begin();
+        assert!(guest.feed(&vec![1; (AHEAD + RATE) as usize * CHANNELS]));
+        assert!(!guest.feed(&[1; 960]));
+        guest.feed_end();
+        assert!(!guest.feed(&[1; 960]));
+        assert_eq!(guest.now_playing(), None);
     }
 }

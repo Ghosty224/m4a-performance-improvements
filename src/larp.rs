@@ -124,7 +124,6 @@ static CHUNK: AtomicU32 = AtomicU32::new(960);
 static OPTIONS: AtomicU32 = AtomicU32::new(0);
 static TAGS: [AtomicU32; STREAMS] = [const { AtomicU32::new(0) }; STREAMS];
 static CHANNELS: [AtomicU32; STREAMS] = [const { AtomicU32::new(2) }; STREAMS];
-static REPLACED: AtomicU32 = AtomicU32::new(0);
 static FIRST: OnceLock<()> = OnceLock::new();
 static READS: Mutex<Option<HashMap<u64, Read>>> = Mutex::new(None);
 static RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -179,16 +178,16 @@ pub fn tick() {
     }
 }
 
-pub fn follow(station: u64) -> usize {
+pub fn follow(station: u64) {
     let Ok(guard) = READS.lock() else {
-        return 0;
+        return;
     };
     let Some(reads) = guard.as_ref() else {
-        return 0;
+        return;
     };
     let tick = TICK.load(Ordering::SeqCst);
     let Ok(mut kept) = STARTS.lock() else {
-        return 0;
+        return;
     };
     let seen: Vec<(u64, Read)> = items(station)
         .into_iter()
@@ -206,27 +205,9 @@ pub fn follow(station: u64) -> usize {
     for (slot, item) in OUR_ITEMS.iter().zip(ours.into_iter().chain(std::iter::repeat(0))) {
         slot.store(item, Ordering::SeqCst);
     }
-    let found = ranges.len();
     if let Ok(mut r) = RANGES.lock() {
         *r = ranges;
     }
-    found
-}
-
-pub fn describe(station: u64) -> String {
-    let reads = READS.lock().ok().and_then(|r| r.clone()).unwrap_or_default();
-    let items: Vec<String> = items(station)
-        .into_iter()
-        .map(|item| match header_of(item) {
-            Some(h) => format!("{item:#x} header {h:#x} {:x?}", reads.get(&h)),
-            None => format!("{item:#x} no stream"),
-        })
-        .collect();
-    format!("{} reads seen; items {items:?}", reads.len())
-}
-
-pub fn replaced() -> u32 {
-    REPLACED.swap(0, Ordering::Relaxed)
 }
 
 pub fn current_station() -> u64 {
@@ -595,7 +576,6 @@ fn apu_inner(handle: *mut c_void, command: *mut u8, total: *mut u32) -> i32 {
         }
     });
     samples.iter_mut().filter(|s| **s == SENTINEL).for_each(|s| *s = 0);
-    REPLACED.fetch_add(1, Ordering::Relaxed);
     rc
 }
 

@@ -81,9 +81,10 @@ extern "C" fn script_main() {
         return;
     }
     let logo_file = plugin_dir().map(|d| d.join(LOGO_FILE)).unwrap_or_default();
-    let mut song = 0;
+    let mut song = Song::default();
     let mut last_try: Option<Instant> = None;
-    let mut last_log = Instant::now();
+    let mut last_logo: Option<Instant> = None;
+    let mut was_tuned = false;
     while !SHUTDOWN.load(Ordering::SeqCst) {
         vicehook::wait(0);
         larp::tick();
@@ -97,7 +98,7 @@ extern "C" fn script_main() {
         let Some(ours) = radio.as_ref() else {
             continue;
         };
-        let blocks = larp::follow(ours.station);
+        larp::follow(ours.station);
         let tuned = larp::current_station() == ours.station;
         let keys = std::mem::take(&mut *KEYS.lock().unwrap_or_else(|e| e.into_inner()));
         if tuned && !station.fed() {
@@ -110,21 +111,20 @@ extern "C" fn script_main() {
                 }
             }
         }
-        let playing = station.now_playing();
-        if let Some(now) = playing.as_ref().filter(|now| now.number != song) {
-            song = now.number;
+        if let Some(now) = station.now_playing().filter(|now| (now.number, &now.title) != (song.number, &song.title)) {
             larp::show_song(&now.title, &now.artist);
             if tuned {
-                vicehook::notify(&describe(now));
+                vicehook::notify(&describe(&now));
             }
+            song = now;
         }
-        if last_log.elapsed() >= EVERY {
-            last_log = Instant::now();
-            let logo = ours.show_logo(&logo_file);
-            vicehook::log(&format!("tuned {tuned}, logo {logo}, {blocks} blocks followed, {} outputs replaced, playing {}", larp::replaced(), playing.as_ref().map(describe).unwrap_or_default()));
-            if tuned && blocks == 0 {
-                vicehook::log(&larp::describe(ours.station));
-            }
+        if tuned != was_tuned {
+            was_tuned = tuned;
+            vicehook::log(if tuned { "tuned in" } else { "tuned out" });
+        }
+        if last_logo.is_none_or(|at| at.elapsed() >= EVERY) {
+            last_logo = Some(Instant::now());
+            ours.show_logo(&logo_file);
         }
     }
 }
@@ -218,7 +218,7 @@ pub extern "C" fn viceradio_state(out: *mut State) -> i32 {
     };
     out.station = larp::name_hash(NAME);
     out.song = song.number;
-    out.position_ms = ms(station.live().saturating_sub(song.first));
+    out.position_ms = ms(song.offset + station.live().saturating_sub(song.first));
     out.duration_ms = ms(if song.length != 0 { song.length } else { song.frames });
     out.source = if station.fed() { SOURCE_FED } else { SOURCE_LIBRARY };
     copy_text(&mut out.title, &song.title);
@@ -266,8 +266,7 @@ pub extern "C" fn viceradio_feed(pcm: *const i16, frames: u32) -> u32 {
     if pcm.is_null() {
         return 0;
     }
-    station.feed(unsafe { std::slice::from_raw_parts(pcm, frames as usize * 2) });
-    frames
+    if station.feed(unsafe { std::slice::from_raw_parts(pcm, frames as usize * 2) }) { frames } else { 0 }
 }
 
 #[unsafe(no_mangle)]
@@ -275,7 +274,7 @@ pub extern "C" fn viceradio_feed_song(state: *const State) {
     let (Some(station), Some(state)) = (STATION.get().filter(|s| s.fed()), unsafe { state.as_ref() }) else {
         return;
     };
-    station.feed_song(Song { number: state.song, title: read_text(&state.title), artist: read_text(&state.artist), length: frames(state.duration_ms), ..Song::default() });
+    station.feed_song(Song { number: state.song, title: read_text(&state.title), artist: read_text(&state.artist), offset: frames(state.position_ms), length: frames(state.duration_ms), ..Song::default() });
 }
 
 #[unsafe(no_mangle)]
