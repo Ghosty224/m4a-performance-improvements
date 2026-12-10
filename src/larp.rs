@@ -109,6 +109,13 @@ const SOUND_ATTACH: u64 = 0x01AD_06B0;
 const SOUND_RECORD: u64 = 0x18;
 const SOUND_BUCKET: u64 = 0x7e;
 const SOUND_INDEX: u64 = 0x110;
+const SOUND_CHILDREN: u64 = 0xb4;
+const SOUND_SIZE: u64 = 0x260;
+const VOICE_SIDE: u64 = 0x1f8;
+const VOICE_KIND: u32 = 0x11;
+const BUCKETS: u64 = 0x0AB7_3AA0;
+const BUCKET_SIZE: u64 = 0x8ad0;
+const BUCKET_SOUNDS: u64 = 0x8ab8;
 const ALLOCATE: u64 = 0x04D9_C140;
 const LOCK: u64 = 0x0000_4B40;
 const UNLOCK: u64 = 0x04D9_DAB0;
@@ -545,12 +552,32 @@ fn stream(deck: u64) {
             STREAM.fetch_add(1, Ordering::Relaxed);
             clear(ring);
             feed(ring);
+            let sides = set_sides(sound, bucket);
             let attached = attach(sound, ring, 2, RATE);
-            vicehook::log(&format!("sound {} attached {}", SOUND.fetch_add(1, Ordering::Relaxed) + 1, attached != 0));
+            vicehook::log(&format!("sound {} attached {}, sides set {sides}", SOUND.fetch_add(1, Ordering::Relaxed) + 1, attached != 0));
         }
         Some(current) if current == ring => feed(ring),
         _ => {}
     }
+}
+
+fn set_sides(sound: u64, bucket: u8) -> bool {
+    let buckets = read_u64(BASE.load(Ordering::Relaxed) + BUCKETS).unwrap_or(0);
+    let Some(sounds) = read_u64(buckets + u64::from(bucket) * BUCKET_SIZE + BUCKET_SOUNDS) else {
+        return false;
+    };
+    (0..2u64).all(|side| {
+        let Some(child) = read_u32(sound + SOUND_CHILDREN + side * 2).map(|index| index as u16).filter(|index| *index != u16::MAX) else {
+            return false;
+        };
+        let voice = sounds + u64::from(child) * SOUND_SIZE;
+        let kind = read_u64(voice + SOUND_RECORD).and_then(read_u32).unwrap_or(0) & 0xff;
+        if kind != VOICE_KIND {
+            return false;
+        }
+        write(voice + VOICE_SIDE, &[1u8 << side]);
+        true
+    })
 }
 
 fn feed(ring: u64) {
