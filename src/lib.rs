@@ -89,7 +89,7 @@ extern "C" fn run() {
         vicehook::log("no game base from ViceHook: not started");
         return;
     };
-    if !larp::install(base, Source { ready, fill }) {
+    if !larp::install(base, Source { fill }) {
         return;
     }
     let jobs = stations::start();
@@ -162,13 +162,6 @@ impl Shown {
         }
         self.songs.insert(station.hash, name);
     }
-}
-
-fn ready(hash: u32) -> bool {
-    stations::find(hash).is_some_and(|station| {
-        station.want();
-        station.ready()
-    })
 }
 
 fn fill(hash: u32, stream: u32, samples: &mut [i16]) {

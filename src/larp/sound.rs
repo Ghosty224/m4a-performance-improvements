@@ -7,7 +7,6 @@ use crate::vicehook;
 
 #[derive(Clone, Copy)]
 pub struct Source {
-    pub ready: fn(u32) -> bool,
     pub fill: fn(u32, u32, &mut [i16]),
 }
 
@@ -212,12 +211,9 @@ fn start(deck: u64, station: u64, bus: u32) {
     if bus == NO_BUS || peek::<u32>(deck + DECK_PLAY_STATE) == DECK_PLAYING || sound_of(deck).is_some() {
         return;
     }
-    let (Some(source), Some(hash)) = (SOURCE.get(), block::hash_of(station)) else {
+    let Some(hash) = block::hash_of(station) else {
         return;
     };
-    if !(source.ready)(hash) {
-        return;
-    }
     let Some(sound) = create(deck, station, bus) else {
         return;
     };

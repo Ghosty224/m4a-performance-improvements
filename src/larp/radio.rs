@@ -201,7 +201,8 @@ pub fn station_of(hash: u32) -> Option<u64> {
 
 fn refresh(station: u64, hash: u32) -> Option<u64> {
     let track = track_record(hash)?;
-    (write_all(station + block::TRACK, &track) && sound::take_over(station)).then_some(station)
+    let has_deck = write_all(station + block::TRACK, &track) && (read::<u32>(station + STATION_DECK_COUNT)? > 0 || add_deck(station));
+    (has_deck && sound::take_over(station)).then_some(station)
 }
 
 fn build(games: &[u64], hash: u32, timer: Option<u16>) -> Option<u64> {

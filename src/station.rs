@@ -84,10 +84,6 @@ impl Station {
         now() < self.wanted.load(Ordering::Relaxed) + KEPT
     }
 
-    pub fn ready(&self) -> bool {
-        self.state().audio.end() > now()
-    }
-
     pub fn fill(&self, stream: u32, out: &mut [i16]) {
         self.state().audio.fill(stream, now(), out);
     }
