@@ -8,9 +8,10 @@ pub struct Config {
     pub back: u32,
 }
 
+const VOLUME_MIN: f32 = -40.0;
+const VOLUME_MAX: f32 = 10.0;
 const PAGE_UP: u32 = 0x21;
 const PAGE_DOWN: u32 = 0x22;
-const VOLUME: std::ops::RangeInclusive<f32> = -40.0..=10.0;
 const KEYS: [(&str, u32); 12] = [
     ("pageup", PAGE_UP),
     ("pagedown", PAGE_DOWN),
@@ -26,23 +27,41 @@ const KEYS: [(&str, u32); 12] = [
     ("f10", 0x79),
 ];
 
-pub fn parse(text: &str) -> Config {
-    let pairs: Vec<(String, String)> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with(['#', ';']))
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
-        .collect();
-    let folders = pairs.iter().filter(|(key, value)| key == "folder" && !value.is_empty()).map(|(_, value)| PathBuf::from(value)).collect();
-    let key = |name: &str, fallback: u32| pairs.iter().rev().find(|(k, _)| k == name).and_then(|(_, v)| key_code(v)).unwrap_or(fallback);
-    let volume = pairs.iter().rev().find(|(k, _)| k == "volume").and_then(|(_, v)| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(*VOLUME.start(), *VOLUME.end());
-    Config { folders, volume, next: key("next", PAGE_DOWN), back: key("back", PAGE_UP) }
+pub fn parse(text: &str) -> (Config, Vec<String>) {
+    let mut config = Config { folders: Vec::new(), volume: 0.0, next: PAGE_DOWN, back: PAGE_UP };
+    let mut problems = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if !set(&mut config, line) {
+            problems.push(format!("ignored \"{line}\""));
+        }
+    }
+    (config, problems)
 }
 
-fn key_code(name: &str) -> Option<u32> {
-    let name = name.to_ascii_lowercase().replace([' ', '_', '-'], "");
-    KEYS.iter().find(|(k, _)| *k == name).map(|(_, code)| *code)
+fn set(config: &mut Config, line: &str) -> bool {
+    let Some((name, value)) = line.split_once('=').map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim())) else {
+        return false;
+    };
+    match name.as_str() {
+        "folder" if !value.is_empty() => config.folders.push(PathBuf::from(value)),
+        "volume" => return volume(value).map(|volume| config.volume = volume).is_some(),
+        "next" => return key(value).map(|key| config.next = key).is_some(),
+        "back" => return key(value).map(|key| config.back = key).is_some(),
+        _ => return false,
+    }
+    true
+}
+
+fn volume(value: &str) -> Option<f32> {
+    value.parse().ok().filter(|volume: &f32| volume.is_finite()).map(|volume| volume.clamp(VOLUME_MIN, VOLUME_MAX))
+}
+
+fn key(value: &str) -> Option<u32> {
+    let value = value.to_ascii_lowercase().replace([' ', '_', '-'], "");
+    KEYS.iter().find(|(name, _)| *name == value).map(|(_, code)| *code)
 }
 
 #[cfg(test)]
@@ -50,25 +69,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folders_repeat_and_keys_default_to_page_down_and_up() {
-        let c = parse("# my music\nfolder = F:\\Music\nfolder=D:\\More\n");
-        assert_eq!(c.folders, vec![PathBuf::from("F:\\Music"), PathBuf::from("D:\\More")]);
-        assert_eq!((c.next, c.back), (PAGE_DOWN, PAGE_UP));
+    fn every_setting_is_read_and_folders_repeat() {
+        let (config, problems) = parse("\u{feff}# my music\nfolder = F:\\Music\nfolder=D:\\More\n\nvolume = -4.5\nnext = Page Down\nBack = F9\n");
+        assert_eq!(config, Config { folders: vec![PathBuf::from("F:\\Music"), PathBuf::from("D:\\More")], volume: -4.5, next: PAGE_DOWN, back: 0x78 });
+        assert!(problems.is_empty());
     }
 
     #[test]
-    fn the_volume_is_a_level_in_db_kept_within_limits() {
-        assert_eq!(parse("").volume, 0.0);
-        assert_eq!(parse("volume = -4.5").volume, -4.5);
-        assert_eq!(parse("volume = 90").volume, 10.0);
-        assert_eq!(parse("volume = loud").volume, 0.0);
-        assert_eq!(parse("volume = nan").volume, 0.0);
+    fn mistakes_are_reported_and_keep_the_defaults() {
+        let (config, problems) = parse("next = banana\nvolume = nan\nfolder =\nfolders = F:\\Music\nhello");
+        assert_eq!(config, parse("").0);
+        assert_eq!(problems.len(), 5);
     }
 
     #[test]
-    fn keys_are_named_loosely_and_unknown_names_fall_back() {
-        let c = parse("next = Page Down\nback = F9\n");
-        assert_eq!((c.next, c.back), (PAGE_DOWN, 0x78));
-        assert_eq!(parse("next = banana").next, PAGE_DOWN);
+    fn the_volume_stays_within_limits() {
+        assert_eq!(parse("volume = 90").0.volume, VOLUME_MAX);
+        assert_eq!(parse("volume = -90").0.volume, VOLUME_MIN);
     }
 }
