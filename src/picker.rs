@@ -24,7 +24,7 @@ enum Line {
     Image(PathBuf),
 }
 
-const IMAGES: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
+const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "bmp", "ico"];
 const SETTLE: Duration = Duration::from_millis(200);
 const LETTERS: u32 = 26;
 

@@ -27,7 +27,7 @@ On the right is the chosen station: its logo, the song playing, and what can be 
 
 - Arrow keys and `Enter`, `Esc` to go back or close. Once the menu is open the pad's d-pad, A and B work too.
 - Add a station: type its name, then pick a folder. It joins the wheel as soon as its songs are read.
-- For each station: Tune in (in a car), Skip this song, its name, its logo (any PNG, JPEG or BMP, cut to a square), its
+- For each station: Tune in (in a car), Skip this song, its name, its logo (any PNG, JPEG, BMP or ICO, cut to a square), its
   folders (`Enter` twice on one removes it) and Add a folder. Remove this station asks once more and never touches the
   music files.
 - Settings: the volume, sharing in co-op, and the keys.
