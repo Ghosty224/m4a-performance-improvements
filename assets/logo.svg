@@ -1,36 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1b0f3f"/>
-      <stop offset="0.6" stop-color="#4a1a6b"/>
-      <stop offset="1" stop-color="#0c2a4d"/>
-    </linearGradient>
-    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffd23f"/>
-      <stop offset="1" stop-color="#ff5d73"/>
-    </linearGradient>
-  </defs>
-  <rect width="256" height="256" fill="url(#sky)"/>
-  <g fill="none" stroke="#2fe6d0" stroke-width="7" stroke-linecap="round">
-    <path d="M85 76 A50 50 0 0 1 171 76"/>
-    <path d="M68 62 A72 72 0 0 1 188 62" stroke-opacity="0.75"/>
-    <path d="M52 47 A94 94 0 0 1 204 47" stroke-opacity="0.45"/>
-  </g>
-  <path d="M94 117 A34 34 0 0 1 162 117 Z" fill="url(#sun)"/>
-  <g fill="none" stroke="#0a0820" stroke-width="30" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M42 136 L64 180 L86 136 M110 136 V180 M168 142 Q161 136 151 136 Q133 136 133 158 Q133 180 151 180 Q161 180 168 174 M215 136 H192 V180 H215 M192 158 H211"/>
-  </g>
-  <g fill="none" stroke="#fff4e0" stroke-width="15" stroke-linejoin="miter" stroke-linecap="butt">
-    <path d="M40 131 L64 178 L88 131"/>
-    <path d="M110 129 V187"/>
-    <path d="M170 145 Q163 136.500 151 136.500 Q133 136.500 133 158 Q133 179.500 151 179.500 Q163 179.500 170 171"/>
-    <path d="M217 136.500 H192 V179.500 H217 M192 158 H212"/>
-  </g>
-  <g fill="none" stroke="#2fe6d0" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M72 226 V206 H80 Q87 206 87 212 Q87 218 80 218 H72 M80 218 L87 226"/>
-    <path d="M98 226 L106 206 L114 226 M101 220 H111"/>
-    <path d="M125 206 V226 H131 Q141 226 141 216 Q141 206 131 206 Z"/>
-    <path d="M152 206 V226"/>
-    <path d="M173 206 Q183 206 183 216 Q183 226 173 226 Q163 226 163 216 Q163 206 173 206 Z"/>
+  <circle cx="128" cy="128" r="120" fill="#303030"/>
+  <g fill="#e0e0e0">
+    <ellipse cx="96" cy="176" rx="22" ry="15" transform="rotate(-20 96 176)"/>
+    <ellipse cx="168" cy="160" rx="22" ry="15" transform="rotate(-20 168 160)"/>
+    <rect x="110" y="90" width="9" height="82"/>
+    <rect x="182" y="74" width="9" height="82"/>
+    <polygon points="110,84 191,68 191,88 110,104"/>
   </g>
 </svg>
