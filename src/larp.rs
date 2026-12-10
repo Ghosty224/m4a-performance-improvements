@@ -14,6 +14,19 @@ pub struct Radio {
     pub station: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Track {
+    read: Read,
+    length: Option<u64>,
+    seen: u32,
+}
+
+#[derive(Default)]
+struct Reads {
+    map: HashMap<u64, (Read, u64)>,
+    count: u64,
+}
+
 type Read = (u64, u64, u64);
 type ApuEnqueue = extern "system" fn(*mut c_void, *mut u8, *mut u32) -> i32;
 type QueueEnqueue = extern "system" fn(u64, u64) -> u64;
@@ -65,6 +78,7 @@ const STATION_INIT: u64 = 0x0242_ECB0;
 const SETTINGS: usize = 0x360;
 const SETTINGS_AT: u64 = 0x800;
 const HANDOVER: u64 = 0xF00;
+const HANDOVER_MAX: u64 = 0x20000;
 const SETTINGS_MAX: usize = 0x400;
 const NAME: usize = 8;
 const ORDER: usize = 0xc;
@@ -93,7 +107,12 @@ const MIN_HEADER: u64 = 0x6000;
 const MIN_READ: u32 = 0x1000;
 const BLOCK_SIZE: u64 = 0x80000;
 const TRACK_SPAN: u64 = 0x4000_0000;
-const READS_KEPT: usize = 0x10000;
+const READS_KEPT: usize = 0x4000;
+const TRACK_HEADER: usize = 0x400;
+const TRACK_MAGIC: &[u8] = b"ADAT";
+const TRACK_INDEXED: u16 = 0x1;
+const TRACK_TAGGED: u16 = 0x20;
+const TRACK_DATA: u64 = 0x55;
 
 const ACTIVATE: u32 = 1;
 const PROCESS: u32 = 3;
@@ -124,10 +143,11 @@ static CHUNK: AtomicU32 = AtomicU32::new(960);
 static OPTIONS: AtomicU32 = AtomicU32::new(0);
 static TAGS: [AtomicU32; STREAMS] = [const { AtomicU32::new(0) }; STREAMS];
 static CHANNELS: [AtomicU32; STREAMS] = [const { AtomicU32::new(2) }; STREAMS];
+static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 static FIRST: OnceLock<()> = OnceLock::new();
-static READS: Mutex<Option<HashMap<u64, Read>>> = Mutex::new(None);
+static READS: Mutex<Option<Reads>> = Mutex::new(None);
 static RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static STARTS: Mutex<Vec<(u64, Read, u32)>> = Mutex::new(Vec::new());
+static STARTS: Mutex<Vec<(u64, Track)>> = Mutex::new(Vec::new());
 static TEXT_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
 static TEXT_PAGE: AtomicU64 = AtomicU64::new(0);
 static TRACK_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
@@ -189,16 +209,32 @@ pub fn follow(station: u64) {
     let Ok(mut kept) = STARTS.lock() else {
         return;
     };
-    let seen: Vec<(u64, Read)> = items(station)
-        .into_iter()
-        .filter_map(header_of)
-        .filter_map(|h| reads.get(&h).copied().or_else(|| kept.iter().find(|k| k.0 == h).map(|k| k.1)).map(|start| (h, start)))
-        .collect();
-    kept.retain(|(h, _, at)| !seen.iter().any(|s| s.0 == *h) && at + STARTS_KEPT_FOR >= tick);
-    kept.extend(seen.into_iter().map(|(h, start)| (h, start, tick)));
-    let starts: Vec<Read> = kept.iter().map(|k| k.1).collect();
+    let headers: Vec<u64> = items(station).into_iter().filter_map(header_of).collect();
+    for &header in &headers {
+        let known = kept.iter().position(|(at, _)| *at == header);
+        let start = reads.map.get(&header).map(|(read, _)| *read);
+        match (known, start) {
+            (Some(at), Some(read)) if kept[at].1.read != read => kept[at].1 = Track { read, length: None, seen: tick },
+            (None, Some(read)) => kept.push((header, Track { read, length: None, seen: tick })),
+            _ => {}
+        }
+        let Some((_, track)) = kept.iter_mut().find(|(at, _)| *at == header) else {
+            if UNKNOWN.swap(header, Ordering::SeqCst) != header {
+                vicehook::log(&format!("track header {header:#x} was not seen being read: its audio is not replaced"));
+            }
+            continue;
+        };
+        track.seen = tick;
+        let mut bytes = vec![0u8; TRACK_HEADER.min(track.read.2 as usize)];
+        let length = if read(header, &mut bytes) { track_length(&bytes) } else { None };
+        if length.is_some() && length != track.length {
+            track.length = length;
+            vicehook::log(&format!("track at {:#x}, {:#x} bytes", track.read.1, length.unwrap_or(0)));
+        }
+    }
+    kept.retain(|(_, track)| track.seen + STARTS_KEPT_FOR >= tick);
+    let ranges: Vec<(u64, u64)> = reads.map.iter().filter(|(_, (read, _))| kept.iter().any(|(_, track)| track.holds(*read))).map(|(dest, (read, _))| (*dest, dest + read.2.max(BLOCK_SIZE))).collect();
     drop(kept);
-    let ranges: Vec<(u64, u64)> = reads.iter().filter(|(_, read)| starts.iter().any(|start| in_track(*start, **read))).map(|(dest, _)| (*dest, dest + BLOCK_SIZE)).collect();
     drop(guard);
     let current: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BASE.load(Ordering::SeqCst) + CURRENT_ITEM) };
     let ours: Vec<u64> = items(station).into_iter().chain([current(station)]).collect();
@@ -463,11 +499,9 @@ fn text_page() -> Option<u64> {
 }
 
 fn hand_over(station: u64) {
-    let Some(reads) = READS.lock().ok().and_then(|r| r.clone()) else {
+    let Some(data) = READS.lock().ok().and_then(|r| r.as_ref().map(Reads::packed)) else {
         return;
     };
-    let mut data: Vec<u64> = vec![reads.len() as u64];
-    data.extend(reads.iter().flat_map(|(dest, (file, offset, size))| [*dest, *file, *offset, *size]));
     let size = data.len() * 8;
     let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x04) } as u64;
     if memory == 0 {
@@ -484,7 +518,7 @@ fn take_over(station: u64) -> usize {
         return 0;
     };
     write(station + HANDOVER, &0u64.to_le_bytes());
-    let count = read_u64(memory).unwrap_or(0).min(READS_KEPT as u64) as usize;
+    let count = read_u64(memory).unwrap_or(0).min(HANDOVER_MAX) as usize;
     let mut data = vec![0u64; count * 4];
     let read_ok = read(memory + 8, &mut data);
     unsafe { VirtualFree(memory as *mut c_void, 0, 0x8000) };
@@ -494,9 +528,9 @@ fn take_over(station: u64) -> usize {
     if !read_ok {
         return 0;
     }
-    let map = reads.get_or_insert_with(HashMap::new);
+    let map = &mut reads.get_or_insert_default().map;
     for entry in data.chunks_exact(4) {
-        map.entry(entry[0]).or_insert((entry[1], entry[2], entry[3]));
+        map.entry(entry[0]).or_insert(((entry[1], entry[2], entry[3]), 0));
     }
     count
 }
@@ -661,11 +695,13 @@ extern "system" fn queue_detour(queue: u64, request: u64) -> u64 {
         let (dest, size) = (fields[REQUEST_DEST], fields[REQUEST_SIZE] as u32);
         let read_at = (fields[REQUEST_FILE], fields[REQUEST_OFFSET], u64::from(size));
         if let (true, Ok(mut table)) = (size >= MIN_READ, READS.lock()) {
-            let map = table.get_or_insert_with(HashMap::new);
-            if map.len() > READS_KEPT {
-                map.clear();
+            let reads = table.get_or_insert_default();
+            reads.add(dest, read_at);
+            let trimmed = RANGES.lock().is_ok_and(|ranges| reads.prune(&ranges));
+            drop(table);
+            if trimmed {
+                vicehook::log("read table trimmed, audio still playing kept");
             }
-            map.insert(dest, read_at);
         }
     }
     let original: QueueEnqueue = unsafe { std::mem::transmute(QUEUE_ORIGINAL.load(Ordering::Relaxed) as usize) };
@@ -709,10 +745,57 @@ fn header_of(item: u64) -> Option<u64> {
     read_u64(entry + ENTRY_HEADER)
 }
 
-fn in_track(start: Read, read: Read) -> bool {
-    let (file, header, header_size) = start;
-    let (other, offset, size) = read;
-    file == other && size <= BLOCK_SIZE && offset > header && offset - header < TRACK_SPAN && (offset - header) % BLOCK_SIZE < header_size.max(MIN_HEADER)
+impl Track {
+    fn holds(&self, read: Read) -> bool {
+        let (file, header, header_size) = self.read;
+        let (other, offset, size) = read;
+        if file != other || offset <= header {
+            return false;
+        }
+        let at = offset - header;
+        match self.length {
+            Some(length) => at < length,
+            None => size <= BLOCK_SIZE && at < TRACK_SPAN && at % BLOCK_SIZE < header_size.max(MIN_HEADER),
+        }
+    }
+}
+
+impl Reads {
+    fn add(&mut self, dest: u64, read: Read) {
+        self.count += 1;
+        self.map.insert(dest, (read, self.count));
+    }
+
+    fn prune(&mut self, playing: &[(u64, u64)]) -> bool {
+        if self.map.len() <= READS_KEPT {
+            return false;
+        }
+        let recent = self.count.saturating_sub(READS_KEPT as u64 / 2);
+        self.map.retain(|dest, (_, number)| *number > recent || playing.iter().any(|(from, _)| from == dest));
+        true
+    }
+
+    fn packed(&self) -> Vec<u64> {
+        std::iter::once(self.map.len() as u64).chain(self.map.iter().flat_map(|(dest, ((file, offset, size), _))| [*dest, *file, *offset, *size])).collect()
+    }
+}
+
+fn track_length(header: &[u8]) -> Option<u64> {
+    let word = |at: usize| header.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
+    let long = |at: usize| header.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+    if !header.starts_with(TRACK_MAGIC) {
+        return None;
+    }
+    let flags = word(6)?;
+    let count = u32_at(header, 8) as usize;
+    if count > header.len() {
+        return None;
+    }
+    let index = if flags & TRACK_INDEXED != 0 { 2 * count } else { 0 };
+    let tags = if flags & TRACK_TAGGED != 0 { 4 + 4 * count } else { 0 };
+    let ids = 16 + index + tags;
+    let chunks: usize = (0..count).map(|i| (u32_at(header, ids + 4 * i) >> 29) as usize).sum();
+    (0..chunks).map_while(|i| long(ids + 4 * count + 8 * i)).find(|chunk| chunk >> 56 == TRACK_DATA).map(|chunk| (chunk & 0xfff_ffff) + (chunk >> 28 & 0xfff_ffff))
 }
 
 fn inline(at: u64, prologue: &[u8], detour: u64, slot: &AtomicU64) -> bool {
@@ -836,15 +919,55 @@ mod tests {
         assert_eq!(name_hash("adder"), 0xB779A091);
     }
 
+    fn track(read: Read, length: Option<u64>) -> Track {
+        Track { read, length, seen: 0 }
+    }
+
     #[test]
     fn a_block_belongs_to_the_track_its_header_starts() {
-        let start = (7, 0x1000_0000, 0x6000);
-        assert!(in_track(start, (7, 0x1000_0000 + 0x3e0, BLOCK_SIZE)));
-        assert!(in_track(start, (7, 0x1000_0000 + 3 * BLOCK_SIZE + 0x700, BLOCK_SIZE)));
-        assert!(!in_track(start, (8, 0x1000_0000 + 0x3e0, BLOCK_SIZE)));
-        assert!(!in_track(start, (7, 0x1000_0000 + 0x7000, BLOCK_SIZE)));
-        assert!(!in_track(start, (7, 0x0FFF_0000, BLOCK_SIZE)));
-        let long = (7, 0x1000_0000, 0x9000);
-        assert!(in_track(long, (7, 0x1000_0000 + 2 * BLOCK_SIZE + 0x8800, BLOCK_SIZE)));
+        let start = track((7, 0x1000_0000, 0x6000), None);
+        assert!(start.holds((7, 0x1000_0000 + 0x3e0, BLOCK_SIZE)));
+        assert!(start.holds((7, 0x1000_0000 + 3 * BLOCK_SIZE + 0x700, BLOCK_SIZE)));
+        assert!(!start.holds((8, 0x1000_0000 + 0x3e0, BLOCK_SIZE)));
+        assert!(!start.holds((7, 0x1000_0000 + 0x7000, BLOCK_SIZE)));
+        assert!(!start.holds((7, 0x0FFF_0000, BLOCK_SIZE)));
+        let long = track((7, 0x1000_0000, 0x9000), None);
+        assert!(long.holds((7, 0x1000_0000 + 2 * BLOCK_SIZE + 0x8800, BLOCK_SIZE)));
+    }
+
+    #[test]
+    fn a_track_of_known_length_holds_blocks_of_any_size_up_to_its_end() {
+        let start = track((7, 0x1000_0000, 0x6000), Some(0x35_a000));
+        assert!(start.holds((7, 0x1000_0000 + 0x70 + 0x1b_9000, 0x1a_0000)));
+        assert!(start.holds((7, 0x1000_0000 + 0x70 + 0x1_e000, 0x1_e000)));
+        assert!(!start.holds((7, 0x1000_0000 + 0x35_a000, BLOCK_SIZE)));
+        assert!(!start.holds((7, 0x1000_0000, 0x6000)));
+    }
+
+    #[test]
+    fn a_track_header_tells_the_length_of_its_file() {
+        let chunk = |kind: u64, size: u64, at: u64| (kind << 56 | size << 28 | at).to_le_bytes();
+        let mut header = b"ADAT".to_vec();
+        header.extend([1, 0, 0x25, 0xff, 2, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 3, 0]);
+        header.extend([0u8; 12]);
+        header.extend(0x6000_0000u32.to_le_bytes());
+        header.extend(0x1d47_162bu32.to_le_bytes());
+        header.extend([chunk(0x48, 0x1c, 0x44), chunk(0x55, 0x4_0800, 0x60), chunk(0xa3, 4, 0x40)].concat());
+        assert_eq!(track_length(&header), Some(0x4_0860));
+        assert_eq!(track_length(&header[..0x30]), None);
+        assert_eq!(track_length(&[0; 0x40]), None);
+    }
+
+    #[test]
+    fn a_full_read_table_keeps_the_audio_still_playing() {
+        let mut reads = Reads::default();
+        reads.add(1, (7, 0x100, BLOCK_SIZE));
+        for dest in 0..4 * READS_KEPT as u64 {
+            reads.add(0x1000 + dest, (9, dest, 0x1000));
+            reads.prune(&[(1, 1 + BLOCK_SIZE)]);
+        }
+        assert_eq!(reads.map.get(&1).map(|r| r.0), Some((7, 0x100, BLOCK_SIZE)));
+        assert!(reads.map.contains_key(&(0x1000 + 4 * READS_KEPT as u64 - 1)));
+        assert!(reads.map.len() <= READS_KEPT + 1);
     }
 }
