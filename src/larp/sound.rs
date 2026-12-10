@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::memory::{function, game, image, peek, read, read_all, write, write_all};
-use super::{Signature, block, text};
+use super::{Signature, block, radio, text};
 use crate::vicehook;
 
 #[derive(Clone, Copy)]
@@ -41,6 +41,7 @@ const DECK_METHODS: usize = 27;
 const DECK_DESTROY: usize = 0;
 const DECK_PREPARE: usize = 7;
 const DECK_UPDATE: usize = 11;
+const DECK_CLEAR: usize = 25;
 const DECK_PLAY_STATE: u64 = 0x94;
 const DECK_PLAYING: u32 = 2;
 const DECK_BUS: u64 = 0x9c;
@@ -140,11 +141,12 @@ pub fn take_over(station: u64) -> bool {
     methods[DECK_DESTROY] = keep;
     methods[DECK_PREPARE] = prepare as *const () as u64;
     methods[DECK_UPDATE] = update as *const () as u64;
+    methods[DECK_CLEAR] = clear as *const () as u64;
     write_all(station + block::VTABLE, &methods) && write(deck, station + block::VTABLE)
 }
 
 pub fn give_back(station: u64) {
-    for method in [DECK_PREPARE, DECK_UPDATE] {
+    for method in [DECK_PREPARE, DECK_UPDATE, DECK_CLEAR] {
         if let Some(original) = read::<u64>(image(DECK_VTABLE) + method as u64 * 8) {
             write(station + block::VTABLE + method as u64 * 8, original);
         }
@@ -174,6 +176,15 @@ extern "system" fn prepare(deck: u64) -> i32 {
 
 extern "system" fn update(deck: u64) -> i32 {
     call(deck, DECK_UPDATE)
+}
+
+extern "system" fn clear(deck: u64) -> i32 {
+    super::called_by_game(|| {
+        vicehook::log("the game dropped the track of a station: it stays silent until the next reload");
+        write(deck + radio::DECK_TITLES, 0u64);
+        let original: DeckCall = function(peek(image(DECK_VTABLE) + DECK_CLEAR as u64 * 8));
+        original(deck)
+    })
 }
 
 fn call(deck: u64, method: usize) -> i32 {

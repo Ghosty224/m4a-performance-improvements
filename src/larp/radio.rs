@@ -27,6 +27,7 @@ type DeckSetup = extern "system" fn(u64, u64, *mut DeckRequest) -> u8;
 type Records = extern "system" fn(u32) -> u64;
 type RecordFind = extern "system" fn(u64, u32, u32) -> u64;
 type RecordHash = extern "system" fn(u32) -> u32;
+type DeckStart = extern "system" fn(u64, f64);
 
 #[repr(C, align(16))]
 struct DeckRequest([u64; 40]);
@@ -61,9 +62,10 @@ const ORDER_STEP: u32 = 1000;
 
 const DECK_CONSTRUCT: u64 = 0x0117_43C0;
 const DECK_SETUP: u64 = 0x011B_0A90;
+const DECK_START_AT: u64 = 0x011B_0AE0;
 const DECK_REQUEST_INIT: u64 = 0x009B_2EC0;
 const DECK_TITLE_COUNT: u64 = 0xb8;
-const DECK_TITLES: u64 = 0xc0;
+pub const DECK_TITLES: u64 = 0xc0;
 const TITLE_ID: u64 = 0x4;
 const DECK_START: u64 = 0x80;
 const DECK_LENGTH: u64 = 0x350;
@@ -85,11 +87,12 @@ const CHUNK_NAMES_MAX: usize = 0x8_0000;
 const SOUND_REFERENCE: u32 = 0x0018_0000;
 const TRACK_HEADER: [u8; 8] = [0x0f, 0xaa, 0xaa, 0xaa, 0xaa, 0, 0, 0];
 
-pub const KNOWN: [Signature; 8] = [
+pub const KNOWN: [Signature; 9] = [
     (STATION_CONSTRUCT, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
     (STATION_INIT, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
     (DECK_CONSTRUCT, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89]),
     (DECK_SETUP, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48]),
+    (DECK_START_AT, [0x56, 0x48, 0x83, 0xec, 0x30, 0xc5, 0xf9, 0x29]),
     (DECK_REQUEST_INIT, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce]),
     (RECORDS, [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0x96, 0x32]),
     (RECORD_FIND, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x45]),
@@ -129,7 +132,8 @@ impl Radio {
             return;
         }
         write(manager + CHANGED, 1u8);
-        self.settled = heard.is_empty() && stations.len() == self.listings.len().min(STATIONS_MAX.saturating_sub(games.len()));
+        let waiting = stations.iter().filter(|station| !started(**station)).count();
+        self.settled = heard.is_empty() && waiting == 0 && stations.len() == self.listings.len().min(STATIONS_MAX.saturating_sub(games.len()));
         if self.settled {
             vicehook::log(&format!("{} stations on the radio beside the game's {}, listed {listed}", stations.len(), games.len()));
         }
@@ -197,7 +201,7 @@ pub fn station_of(hash: u32) -> Option<u64> {
 
 fn refresh(station: u64, hash: u32) -> Option<u64> {
     let track = track_record(hash)?;
-    (write_all(station + block::TRACK, &track) && start_now(station) && sound::take_over(station)).then_some(station)
+    (write_all(station + block::TRACK, &track) && sound::take_over(station)).then_some(station)
 }
 
 fn build(games: &[u64], hash: u32, timer: Option<u16>) -> Option<u64> {
@@ -248,16 +252,21 @@ fn add_deck(station: u64) -> bool {
         return false;
     }
     write(deck + DECK_LENGTH, ENDLESS)
-        && start_now(station)
         && write(deck + DECK_TITLES, station + block::TITLES)
         && write_all(deck + DECK_TITLE_COUNT, &[1u32, 1])
         && write(station + STATION_DECKS, deck)
         && write(station + STATION_DECK_COUNT, 1u32)
 }
 
-fn start_now(station: u64) -> bool {
-    let start = station + block::DECK + DECK_START;
-    read::<f64>(start).is_some_and(|at| at >= 0.0) || write(start, 0.0f64)
+fn started(station: u64) -> bool {
+    let deck = station + block::DECK;
+    let is_set = || read::<f64>(deck + DECK_START).is_some_and(|at| at >= 0.0);
+    if is_set() || timer_of(station).is_none() {
+        return is_set();
+    }
+    let start: DeckStart = game(DECK_START_AT);
+    start(deck, 0.0);
+    is_set()
 }
 
 fn track_record(hash: u32) -> Option<Vec<u8>> {
