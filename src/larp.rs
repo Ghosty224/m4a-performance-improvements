@@ -24,9 +24,14 @@ type Record = extern "system" fn(u64, u32, u32) -> u64;
 type SourceOf = extern "system" fn(u16) -> u64;
 type SoundSlot = extern "system" fn(u8, u16) -> u64;
 type Single = extern "system" fn(u64) -> u64;
+type SoundTag = extern "system" fn(*mut SoundSetup, u32);
+type SoundCreate = extern "system" fn(u64, u32, u64, *mut SoundSetup);
 
 #[repr(C, align(16))]
 struct Request([u64; 40]);
+
+#[repr(C, align(32))]
+struct SoundSetup([u8; 0x400]);
 
 const RADIO: u64 = 0x0AB5_CDF8;
 const TEXT_FIND: u64 = 0x0375_80D0;
@@ -84,6 +89,13 @@ const DECK_PREPARE: usize = 7;
 const DECK_UPDATE: usize = 11;
 const DECK_TITLE_ROOM: u64 = 0xb8;
 const DECK_TITLES: u64 = 0xc0;
+const DECK_STATION: u64 = 0x78;
+const DECK_PLAY: u64 = 0x94;
+const DECK_PLAYING: u32 = 2;
+const DECK_BUS: u64 = 0x9c;
+const DECK_LOCK: u64 = 0x2d0;
+const DECK_CATEGORY: u64 = 0x2f0;
+const DECK_RECORD: u64 = 0x2f8;
 const DECK_SOUND: u64 = 0x340;
 const DECK_LENGTH: u64 = 0x350;
 const ENDLESS: f64 = 1_000_000.0;
@@ -105,6 +117,15 @@ const REFERENCE_MAX: usize = 0x8_0000;
 const OUTSIDE_AUDIO: u32 = 0xE32D_8E20;
 const OUTSIDE_AUDIO_KIND: u32 = 0x21;
 
+const STATION_ID: u64 = 0x8;
+const STATION_BUS: u64 = 0x61c;
+const FIRST_STATION_SUBMIX: u32 = 0x5b;
+const SETUP_INIT: u64 = 0x052B_3070;
+const SETUP_TAG: u64 = 0x052B_3020;
+const SETUP_DONE: u64 = 0x04DE_1380;
+const SETUP_CONTEXT: u64 = 0x06D8_2750;
+const SOUND_CREATE: u64 = 0x0149_E6E0;
+const SOUND_OWNER: u64 = 0xb88;
 const SOUND_OF: u64 = 0x04DA_31B0;
 const SOUND_SLOT: u64 = 0x01AD_0700;
 const SOUND_ATTACH: u64 = 0x01AD_06B0;
@@ -137,7 +158,7 @@ const RING_STEP: u32 = 1024;
 const RATE: u32 = 48_000;
 const FRAME: u32 = 4;
 
-const KNOWN: [(u64, [u8; 8]); 17] = [
+const KNOWN: [(u64, [u8; 8]); 21] = [
     (STATION_CONSTRUCT, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
     (STATION_INIT, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
     (DECK_ADD, [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83]),
@@ -145,6 +166,10 @@ const KNOWN: [(u64, [u8; 8]); 17] = [
     (MANAGER, [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0x96, 0x32]),
     (RECORD, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x45]),
     (HASH_OF, [0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x54, 0x24]),
+    (SETUP_INIT, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xfa]),
+    (SETUP_TAG, [0x48, 0x63, 0x81, 0x6c, 0x03, 0x00, 0x00, 0x48]),
+    (SETUP_DONE, [0xe9, 0x0b, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc]),
+    (SOUND_CREATE, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
     (SOUND_OF, [0x44, 0x0f, 0xb6, 0x41, 0x06, 0x44, 0x89, 0xc2]),
     (SOUND_SLOT, [0x0f, 0xb6, 0xc9, 0x0f, 0xb7, 0xc2, 0x48, 0x8b]),
     (SOUND_ATTACH, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
@@ -539,11 +564,56 @@ fn deck_call(deck: u64, slot: usize) -> i32 {
     let mut result = 0;
     if original != 0 {
         let call: DeckCall = unsafe { std::mem::transmute(original) };
+        create_sound(deck);
+        stream(deck);
         result = call(deck);
         stream(deck);
     }
     INFLIGHT.fetch_sub(1, Ordering::SeqCst);
     result
+}
+
+fn create_sound(deck: u64) {
+    let base = BASE.load(Ordering::Relaxed);
+    let station = read_u64(deck + DECK_STATION).and_then(read_u64).unwrap_or(0);
+    let bus = read_u32(station + STATION_BUS).unwrap_or(u32::MAX);
+    if station == 0 || bus == u32::MAX || read_u32(deck + DECK_PLAY) == Some(DECK_PLAYING) || sound_of(deck) != 0 {
+        return;
+    }
+    let owner = read_u64(base + RADIO).unwrap_or(0);
+    let record = read_u64(deck + DECK_RECORD).and_then(|record| read_u32(record + 0xc));
+    let category = read_u64(deck + DECK_CATEGORY).and_then(|category| read_u32(category + 8));
+    let (Some(record), Some(category), Some(id), Some(context)) = (record, category, read_u32(station + STATION_ID), read_u32(base + SETUP_CONTEXT)) else {
+        return;
+    };
+    if owner == 0 {
+        return;
+    }
+    let lock: Single = unsafe { std::mem::transmute(base + LOCK) };
+    let unlock: Single = unsafe { std::mem::transmute(base + UNLOCK) };
+    let init: Single = unsafe { std::mem::transmute(base + SETUP_INIT) };
+    let tag: SoundTag = unsafe { std::mem::transmute(base + SETUP_TAG) };
+    let create: SoundCreate = unsafe { std::mem::transmute(base + SOUND_CREATE) };
+    let done: Single = unsafe { std::mem::transmute(base + SETUP_DONE) };
+    let mut setup = SoundSetup([0; 0x400]);
+    let at = &raw mut setup;
+    lock(deck + DECK_LOCK);
+    init(at as u64);
+    setup.0[0x14c..0x150].copy_from_slice(&(-100f32).to_le_bytes());
+    setup.0[0x308..0x30c].copy_from_slice(&2u32.to_le_bytes());
+    setup.0[0x384..0x386].copy_from_slice(&(id as u16).to_le_bytes());
+    setup.0[0x391] = context as u8;
+    setup.0[0x394] = (bus + FIRST_STATION_SUBMIX) as u8;
+    setup.0[0x395] = u8::MAX;
+    setup.0[0x396] |= 0x20;
+    let at = &raw mut setup;
+    tag(at, category);
+    create(owner + SOUND_OWNER, record, deck + DECK_SOUND, at);
+    done(at as u64 + 0x37a);
+    if sound_of(deck) != 0 {
+        write(deck + DECK_BUS, &bus.to_le_bytes());
+    }
+    unlock(deck + DECK_LOCK);
 }
 
 fn stream(deck: u64) {
@@ -573,6 +643,7 @@ fn stream(deck: u64) {
             vicehook::log(&format!("sound {} attached {}, sides set {sides}", SOUND.fetch_add(1, Ordering::Relaxed) + 1, attached != 0));
         }
         Some(current) if current == ring => {
+            set_sides(sound, bucket);
             fill_whole_blocks(sound, ring);
             feed(ring);
         }
