@@ -245,6 +245,9 @@ fn fill(station: &Station, entry: &Entry, library: &mut Library, memory: &Memory
         logo::make_pool(&folder::logos(), key);
     }
     let songs = library.songs(&entry.folders, stop);
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
     let mut state = station.state();
     state.logo = logo;
     if *state.songs == songs {

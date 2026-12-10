@@ -57,8 +57,9 @@ pub fn scan(folders: &[PathBuf], stop: &dyn Fn() -> bool) -> (Vec<PathBuf>, Vec<
             unreadable.push(folder);
             continue;
         };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            if path.is_dir() {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && path.is_dir())) {
                 pending.push(path);
             } else if is_song(&path) {
                 found.push(path);
