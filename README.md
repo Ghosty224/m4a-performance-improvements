@@ -4,8 +4,9 @@ A ViceHook plugin for GTA VI in LarpCity that adds a radio station to the wheel 
 
 - It is a station of its own, added beside the game's: none is replaced. It has its name, logo, song titles and artists
   on the wheel.
-- It borrows the track lists of a music-only station so the game opens real streams for it, and ViceRadio writes your
-  music over those streams after the game decodes them: it is heard through the game's engine, in context.
+- Nothing of the game's plays underneath: the station has no track, host, ad or news of the game's. ViceRadio puts one
+  live track on it, played by the same kind of sound the game uses for the audio of its televisions and films, so it is
+  heard through the game's engine, in context.
 - The station is live: it keeps playing on real time whether anyone is tuned in or not.
 - FLAC and MP3, any number of folders, scanned recursively, shuffled without repeats until every song has played.
 
@@ -104,8 +105,8 @@ The station is the host's for everyone. The guest needs ViceRadio installed, but
 - Guest: `viceradio_feed_begin` when the session starts, `viceradio_feed_song` for each state and `viceradio_feed` for
   each piece of audio as they arrive, in order, `viceradio_feed_end` when it ends.
 - Which car is tuned to the station needs nothing from here: its hash, `joaat("viceradio")`, is the same on every PC and
-  works with the game's own radio natives. Do not force a track or a time on it as with the game's stations: the game
-  only sees the track lists it borrowed, and the feed already keeps everyone in step.
+  works with the game's own radio natives. Do not force a track or a time on it as with the game's stations: it has
+  one endless track, and the feed already keeps everyone in step.
 
 ## License
 

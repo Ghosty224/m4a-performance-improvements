@@ -1,9 +1,6 @@
-use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 use crate::vicehook;
 
@@ -14,36 +11,23 @@ pub struct Radio {
     pub station: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Track {
-    read: Read,
-    length: Option<u64>,
-    seen: u32,
-}
-
-#[derive(Default)]
-struct Reads {
-    map: HashMap<u64, (Read, u64)>,
-    count: u64,
-}
-
-type Read = (u64, u64, u64);
-type ApuEnqueue = extern "system" fn(*mut c_void, *mut u8, *mut u32) -> i32;
-type QueueEnqueue = extern "system" fn(u64, u64) -> u64;
 type Detour = extern "system" fn(u64, u64, u64, u64) -> u64;
 type TextureFind = extern "system" fn(u64) -> u64;
 type PoolLoad = extern "system" fn(*const c_char) -> u8;
-type StorageHelper = extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+type DeckUpdate = extern "system" fn(u64) -> i32;
+type AddDeck = extern "system" fn(u64, *mut Request) -> u64;
+type Attach = extern "system" fn(u64, u64, u32, u32) -> u8;
+type Allocate = extern "system" fn(u64, u64) -> u64;
+type Build = extern "system" fn(u64, u64, u32, u8, u32);
+type Manager = extern "system" fn(u32) -> u64;
+type Record = extern "system" fn(u64, u32, u32) -> u64;
+type SoundSlot = extern "system" fn(u8, u16) -> u64;
+type Single = extern "system" fn(u64) -> u64;
+
+#[repr(C, align(16))]
+struct Request([u64; 40]);
 
 const RADIO: u64 = 0x0AB5_CDF8;
-const IAT_APU_ENQUEUE: u64 = 0x0679_4158;
-const APU_CONNECT_INPUT: u64 = 0x09AE_9890;
-const STORAGE_HELPER: u64 = 0x028C_9960;
-const STORAGE_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00];
-const VOICE_UPDATE: u64 = 0x04E6_4710;
-const VOICE_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x58];
-
-
 const TEXT_FIND: u64 = 0x0375_80D0;
 const TEXT_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78];
 const TEXT_SAMPLE: u32 = 0xF399_2334;
@@ -53,9 +37,6 @@ const KEEP_CODE: [u8; 4] = [0x48, 0x89, 0xc8, 0xc3];
 const TEXT_ENTRIES: u64 = 0x80;
 const TEXT_STRINGS: u64 = 0x100;
 const TEXT_MAX: usize = 0x100;
-const CURRENT_ITEM: u64 = 0x0510_3000;
-const TRACK_TEXT_ID: u64 = 0x0246_2C30;
-const TRACK_TEXT_PROLOGUE: [u8; 17] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xce, 0xff, 0x90, 0x88, 0x00, 0x00, 0x00];
 const OUR_TEXT_ID: u32 = 1_986_622_309;
 const TEXTURE_FIND: u64 = 0x04F6_6AC0;
 const TEXTURE_FIND_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x80, 0x3d];
@@ -75,10 +56,9 @@ const CHANGED: u64 = 0x978;
 const CURRENT: u64 = 0xF60;
 const STATION_CONSTRUCT: u64 = 0x0198_4410;
 const STATION_INIT: u64 = 0x0242_ECB0;
+const HAS_NO_MUSIC: u64 = 0x651;
 const SETTINGS: usize = 0x360;
 const SETTINGS_AT: u64 = 0x800;
-const HANDOVER: u64 = 0xF00;
-const HANDOVER_MAX: u64 = 0x20000;
 const SETTINGS_MAX: usize = 0x400;
 const NAME: usize = 8;
 const ORDER: usize = 0xc;
@@ -87,163 +67,99 @@ const SPEECH_COUNT: usize = 0x38;
 const TRACK_COUNT: usize = 0x3c;
 const ITEM_COUNT: usize = 0x14;
 const ITEMS: usize = 0x20;
-const ITEM_PLAYER: u64 = 0x318;
-const PLAYER_SLOT: u64 = 0x48;
-const SLOT_ENTRY: u64 = 0x8;
-const ENTRY_HEADER: u64 = 0x30;
+const MARK_AT: u64 = 0x7f0;
+const MARK: u64 = 0x3230_4f49_4441_5256;
+const TRACK_AT: u64 = 0x900;
+const VTABLE_AT: u64 = 0xa00;
+const RING_AT: u64 = 0xf00;
+const DATA_AT: u64 = 0x1000;
+const MEMORY: usize = DATA_AT as usize + RING_SIZE as usize;
 
-const VOICE_APU_STREAM: usize = 0x5b58;
-const VOICE_CURRENT: usize = 0xf4;
-const VOICE_BLOCKS: usize = 0x10;
-const BLOCK_DESCRIPTOR: usize = 0x60;
-const DESCRIPTOR_CURSOR: usize = 0x10;
+const DECK_ADD: u64 = 0x0245_E150;
+const DECK_REQUEST: u64 = 0x009B_2EC0;
+const DECK_VTABLE: u64 = 0x061D_A120;
+const DECK_VTABLE_SIZE: usize = 0xd8;
+const DECK_UPDATE: usize = 11;
+const DECK_TITLE_ROOM: u64 = 0xb8;
+const DECK_TITLES: u64 = 0xc0;
+const DECK_SOUND: u64 = 0x340;
+const DECK_LENGTH: u64 = 0x350;
+const ENDLESS: f64 = 1_000_000.0;
+const REQUEST_CATEGORY: usize = 2;
+const REQUEST_TRACK: usize = 3;
 
-const QUEUE_ENQUEUE_SLOT: u64 = 0x18;
-const REQUEST_DEST: usize = 1;
-const REQUEST_SIZE: usize = 3;
-const REQUEST_FILE: usize = 4;
-const REQUEST_OFFSET: usize = 5;
-const MIN_HEADER: u64 = 0x6000;
-const MIN_READ: u32 = 0x1000;
-const BLOCK_SIZE: u64 = 0x80000;
-const TRACK_SPAN: u64 = 0x4000_0000;
-const READS_KEPT: usize = 0x4000;
-const TRACK_HEADER: usize = 0x400;
-const TRACK_MAGIC: &[u8] = b"ADAT";
-const TRACK_INDEXED: u16 = 0x1;
-const TRACK_TAGGED: u16 = 0x20;
-const TRACK_DATA: u64 = 0x55;
+const MANAGER: u64 = 0x04DD_B100;
+const RECORD: u64 = 0x04E7_E0F0;
+const HASH_OF: u64 = 0x04E6_6270;
+const SOUNDS: u32 = 1;
+const RADIO_RECORDS: u32 = 2;
+const CATEGORY: u32 = 0x1c;
+const SONGS: u32 = 0x2BE4_2A81;
+const CHUNKS: u64 = 0x58;
+const CHUNK_COUNT: u64 = 0x1c;
+const CHUNK_NAMES: u64 = 0x28;
+const REFERENCE: u32 = 0x0018_0000;
+const REFERENCE_MAX: usize = 0x8_0000;
+const OUTSIDE_AUDIO: u32 = 0xC584_7217;
+const OUTSIDE_AUDIO_KIND: u32 = 0x21;
 
-const ACTIVATE: u32 = 1;
-const PROCESS: u32 = 3;
-const ACTIVATE_CHANNELS: usize = 24;
-const PROCESS_OUTPUT_LENGTH: usize = 0x34;
-const PROCESS_OUTPUT: usize = 0x38;
-const CONNECT_FRAMES: u64 = 0x10;
-const CONNECT_OPTIONS: u64 = 0x14;
-const DEINTERLEAVED_OUTPUT: u32 = 4;
-const STREAMS: usize = 256;
-const MAX_OUTPUT: usize = 0x8000;
-const SENTINEL: u32 = 0x7FC0_DEAD;
-const FRESH_FOR: u32 = 300;
-const STARTS_KEPT_FOR: u32 = 5000;
+const SOUND_OF: u64 = 0x04DA_31B0;
+const SOUND_SLOT: u64 = 0x01AD_0700;
+const SOUND_ATTACH: u64 = 0x01AD_06B0;
+const SOUND_RECORD: u64 = 0x18;
+const SOUND_BUCKET: u64 = 0x7e;
+const SOUND_INDEX: u64 = 0x110;
+const ALLOCATE: u64 = 0x04D9_C140;
+const LOCK: u64 = 0x0000_4B40;
+const UNLOCK: u64 = 0x04D9_DAB0;
+const RING_CONSTRUCT: u64 = 0x04EE_9870;
+const RING_BUILD: u64 = 0x04EE_9AE0;
+const RING_CLEAR: u64 = 0x04EE_9B80;
+const RING_LOCK: u64 = 0x10;
+const RING_WRITE: u64 = 0x44;
+const RING_HELD: u64 = 0x48;
+const RING_OWNERS: u64 = 0x58;
+const RING_SIZE: u32 = 96_000;
+const RING_STEP: u32 = 1024;
+const RATE: u32 = 48_000;
+const FRAME: u32 = 4;
+
+const KNOWN: [(u64, [u8; 8]); 16] = [
+    (STATION_CONSTRUCT, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
+    (STATION_INIT, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
+    (DECK_ADD, [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83]),
+    (DECK_REQUEST, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce]),
+    (MANAGER, [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0x96, 0x32]),
+    (RECORD, [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x45]),
+    (HASH_OF, [0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x54, 0x24]),
+    (SOUND_OF, [0x44, 0x0f, 0xb6, 0x41, 0x06, 0x44, 0x89, 0xc2]),
+    (SOUND_SLOT, [0x0f, 0xb6, 0xc9, 0x0f, 0xb7, 0xc2, 0x48, 0x8b]),
+    (SOUND_ATTACH, [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec]),
+    (ALLOCATE, [0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x48, 0x89]),
+    (LOCK, [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53]),
+    (UNLOCK, [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a]),
+    (RING_CONSTRUCT, [0x48, 0x89, 0xc8, 0x48, 0xc7, 0x01, 0x00, 0x00]),
+    (RING_BUILD, [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x7c]),
+    (RING_CLEAR, [0x56, 0x48, 0x83, 0xec, 0x20, 0x80, 0x79, 0x51]),
+];
 
 static BASE: AtomicU64 = AtomicU64::new(0);
 static FILL: AtomicUsize = AtomicUsize::new(0);
 static INFLIGHT: AtomicU32 = AtomicU32::new(0);
-static TICK: AtomicU32 = AtomicU32::new(1);
-static EPOCH: OnceLock<Instant> = OnceLock::new();
-static APU_ORIGINAL: AtomicU64 = AtomicU64::new(0);
-static STORAGE_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
-static VOICE_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
-static WRAPPER: AtomicU64 = AtomicU64::new(0);
-static QUEUE_SLOT: AtomicU64 = AtomicU64::new(0);
-static QUEUE_ORIGINAL: AtomicU64 = AtomicU64::new(0);
-static CHUNK: AtomicU32 = AtomicU32::new(960);
-static OPTIONS: AtomicU32 = AtomicU32::new(0);
-static TAGS: [AtomicU32; STREAMS] = [const { AtomicU32::new(0) }; STREAMS];
-static CHANNELS: [AtomicU32; STREAMS] = [const { AtomicU32::new(2) }; STREAMS];
-static UNKNOWN: AtomicU64 = AtomicU64::new(0);
-static FIRST: OnceLock<()> = OnceLock::new();
-static READS: Mutex<Option<Reads>> = Mutex::new(None);
-static RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static STARTS: Mutex<Vec<(u64, Track)>> = Mutex::new(Vec::new());
+static STREAM: AtomicU32 = AtomicU32::new(0);
+static SOUND: AtomicU32 = AtomicU32::new(0);
 static TEXT_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
 static TEXT_PAGE: AtomicU64 = AtomicU64::new(0);
-static TRACK_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
-static OUR_ITEMS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static TEXTS: [(AtomicU32, AtomicU64); 8] = [const { (AtomicU32::new(0), AtomicU64::new(0)) }; 8];
 
 pub fn install(base: u64, fill: Fill) -> bool {
+    if let Some((at, _)) = KNOWN.iter().find(|(at, code)| !matches(base + at, code)) {
+        vicehook::log(&format!("the game function at {at:#x} does not match this game build: no station"));
+        return false;
+    }
     BASE.store(base, Ordering::SeqCst);
     FILL.store(fill as usize, Ordering::SeqCst);
-    let frames = read_u32(base + APU_CONNECT_INPUT + CONNECT_FRAMES).unwrap_or(0);
-    let options = read_u32(base + APU_CONNECT_INPUT + CONNECT_OPTIONS).unwrap_or(0);
-    if frames != 0 {
-        CHUNK.store(frames, Ordering::SeqCst);
-    }
-    OPTIONS.store(options, Ordering::SeqCst);
-    vicehook::log(&format!("audio connection: {frames} frames per output, options {options:#x}"));
-    let Some(apu) = read_u64(base + IAT_APU_ENQUEUE).filter(|a| *a != 0) else {
-        vicehook::log("the audio decoder import is missing: nothing hooked");
-        return false;
-    };
-    if !inline(base + STORAGE_HELPER, &STORAGE_PROLOGUE, storage_detour as *const () as u64, &STORAGE_TRAMPOLINE) {
-        vicehook::log("the storage helper does not match this game build: nothing hooked");
-        return false;
-    }
-    if !inline(base + VOICE_UPDATE, &VOICE_PROLOGUE, voice_detour as *const () as u64, &VOICE_TRAMPOLINE) {
-        vicehook::log("the voice update does not match this game build: nothing hooked");
-        uninstall();
-        return false;
-    }
-    if !inline(base + TRACK_TEXT_ID, &TRACK_TEXT_PROLOGUE, track_text_detour as *const () as u64, &TRACK_TRAMPOLINE) {
-        vicehook::log("the track text lookup does not match this game build: no song titles");
-    }
-    APU_ORIGINAL.store(apu, Ordering::SeqCst);
-    if !put(base + IAT_APU_ENQUEUE, apu_detour as *const () as u64) {
-        APU_ORIGINAL.store(0, Ordering::SeqCst);
-        uninstall();
-        return false;
-    }
     true
-}
-
-pub fn tick() {
-    let epoch = *EPOCH.get_or_init(Instant::now);
-    TICK.store(epoch.elapsed().as_millis() as u32 + 1, Ordering::SeqCst);
-    let wrapper = WRAPPER.swap(0, Ordering::SeqCst);
-    if wrapper != 0 && QUEUE_SLOT.load(Ordering::SeqCst) == 0 {
-        hook_queue(wrapper);
-    }
-}
-
-pub fn follow(station: u64) {
-    let Ok(guard) = READS.lock() else {
-        return;
-    };
-    let Some(reads) = guard.as_ref() else {
-        return;
-    };
-    let tick = TICK.load(Ordering::SeqCst);
-    let Ok(mut kept) = STARTS.lock() else {
-        return;
-    };
-    let headers: Vec<u64> = items(station).into_iter().filter_map(header_of).collect();
-    for &header in &headers {
-        let known = kept.iter().position(|(at, _)| *at == header);
-        let start = reads.map.get(&header).map(|(read, _)| *read);
-        match (known, start) {
-            (Some(at), Some(read)) if kept[at].1.read != read => kept[at].1 = Track { read, length: None, seen: tick },
-            (None, Some(read)) => kept.push((header, Track { read, length: None, seen: tick })),
-            _ => {}
-        }
-        let Some((_, track)) = kept.iter_mut().find(|(at, _)| *at == header) else {
-            if UNKNOWN.swap(header, Ordering::SeqCst) != header {
-                vicehook::log(&format!("track header {header:#x} was not seen being read: its audio is not replaced"));
-            }
-            continue;
-        };
-        track.seen = tick;
-        let mut bytes = vec![0u8; TRACK_HEADER.min(track.read.2 as usize)];
-        let length = if read(header, &mut bytes) { track_length(&bytes) } else { None };
-        if length.is_some() && length != track.length {
-            track.length = length;
-            vicehook::log(&format!("track at {:#x}, {:#x} bytes", track.read.1, length.unwrap_or(0)));
-        }
-    }
-    kept.retain(|(_, track)| track.seen + STARTS_KEPT_FOR >= tick);
-    let ranges: Vec<(u64, u64)> = reads.map.iter().filter(|(_, (read, _))| kept.iter().any(|(_, track)| track.holds(*read))).map(|(dest, (read, _))| (*dest, dest + read.2.max(BLOCK_SIZE))).collect();
-    drop(kept);
-    drop(guard);
-    let current: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BASE.load(Ordering::SeqCst) + CURRENT_ITEM) };
-    let ours: Vec<u64> = items(station).into_iter().chain([current(station)]).collect();
-    for (slot, item) in OUR_ITEMS.iter().zip(ours.into_iter().chain(std::iter::repeat(0))) {
-        slot.store(item, Ordering::SeqCst);
-    }
-    if let Ok(mut r) = RANGES.lock() {
-        *r = ranges;
-    }
 }
 
 pub fn current_station() -> u64 {
@@ -252,25 +168,8 @@ pub fn current_station() -> u64 {
 
 pub fn uninstall() {
     let base = BASE.load(Ordering::SeqCst);
-    if STORAGE_TRAMPOLINE.swap(0, Ordering::SeqCst) != 0 {
-        restore(base + STORAGE_HELPER, &STORAGE_PROLOGUE);
-    }
-    if VOICE_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
-        restore(base + VOICE_UPDATE, &VOICE_PROLOGUE);
-    }
     if TEXT_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
         restore(base + TEXT_FIND, &TEXT_PROLOGUE);
-    }
-    if TRACK_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
-        restore(base + TRACK_TEXT_ID, &TRACK_TEXT_PROLOGUE);
-    }
-    let slot = QUEUE_SLOT.swap(0, Ordering::SeqCst);
-    if slot != 0 {
-        put(slot, QUEUE_ORIGINAL.load(Ordering::SeqCst));
-    }
-    let apu = APU_ORIGINAL.load(Ordering::SeqCst);
-    if apu != 0 {
-        put(base + IAT_APU_ENQUEUE, apu);
     }
     for _ in 0..100 {
         if INFLIGHT.load(Ordering::SeqCst) == 0 {
@@ -298,16 +197,20 @@ impl Radio {
         let current = current_station();
         let hash = name_hash(name);
         if let Some(&station) = list[..count as usize].iter().find(|s| settings_hash(**s) == Some(hash)) {
-            vicehook::log(&format!("station {name} kept from the last load, {} track headers handed over", take_over(station)));
+            if read_u64(station + MARK_AT) != Some(MARK) {
+                vicehook::log("the station of an older ViceRadio is still there: restart the game");
+                return None;
+            }
+            vicehook::log(&format!("station {name} kept from the last load"));
             present(manager, hash, title);
             return Some(Radio { manager, station });
         }
         let candidates: Vec<(u64, Vec<u8>)> = list[1..wheel as usize].iter().copied().filter(|s| *s != current).filter_map(|s| Some((s, settings_record(read_u64(s + SETTINGS as u64)?)?))).collect();
-        let Some((template, mut settings)) = candidates.into_iter().max_by_key(|(_, settings)| (u32_at(settings, SPEECH_COUNT) == 0, u32_at(settings, TRACK_COUNT))) else {
-            vicehook::log("no idle wheel station to take track lists from: no station added");
+        let Some((template, mut settings)) = candidates.into_iter().filter(|(_, settings)| u32_at(settings, SPEECH_COUNT) == 0).min_by_key(|(_, settings)| u32_at(settings, TRACK_COUNT)) else {
+            vicehook::log("no plain wheel station to take the settings layout from: no station added");
             return None;
         };
-        let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x04) } as u64;
+        let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), MEMORY, 0x3000, 0x04) } as u64;
         if memory == 0 {
             return None;
         }
@@ -315,13 +218,21 @@ impl Radio {
         let last = list[..count as usize].iter().filter_map(|s| read_u64(s + SETTINGS as u64)).filter_map(|at| read_u32(at + ORDER as u64)).max().unwrap_or(0);
         settings[NAME..NAME + 4].copy_from_slice(&hash.to_le_bytes());
         settings[ORDER..ORDER + 4].copy_from_slice(&(last + ORDER_STEP).to_le_bytes());
-        if !write(copy, &settings) {
+        settings.truncate(TRACK_COUNT + 4);
+        settings[TRACK_COUNT..].fill(0);
+        let Some(track) = track_record(hash) else {
+            vicehook::log("the game has no plain outside-audio sound: no station added");
+            return None;
+        };
+        if !write(copy, &settings) || !write(memory + TRACK_AT, &track) || !write(memory + MARK_AT, &MARK.to_le_bytes()) {
             return None;
         }
         let construct: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(base + STATION_CONSTRUCT) };
         let init: extern "system" fn(u64) = unsafe { std::mem::transmute(base + STATION_INIT) };
         construct(station, copy);
         init(station);
+        write(station + HAS_NO_MUSIC, &[0]);
+        build_ring(memory);
         let moved = list[wheel as usize];
         let ok = write(manager + LIST + u64::from(count) * 8, &moved.to_le_bytes())
             && write(manager + COUNT, &(count + 1).to_le_bytes())
@@ -329,8 +240,61 @@ impl Radio {
             && write(manager + WHEEL, &(wheel + 1).to_le_bytes())
             && write(manager + CHANGED, &[1]);
         present(manager, hash, title);
-        vicehook::log(&format!("station {name} built at {wheel} as {station:#x}, track lists of {template:#x} ({} lists, {} speech refs), ok {ok}", u32_at(&settings, TRACK_COUNT), u32_at(&settings, SPEECH_COUNT)));
+        vicehook::log(&format!("station {name} built at {wheel} as {station:#x}, settings layout of {template:#x}, ok {ok}"));
         Some(Radio { manager, station })
+    }
+
+    pub fn play(&self) {
+        let base = BASE.load(Ordering::SeqCst);
+        let ours = self.station + VTABLE_AT;
+        let decks = items(self.station);
+        if decks.iter().any(|deck| read_u64(*deck) == Some(ours)) {
+            return;
+        }
+        let Some(deck) = decks.first().copied().or_else(|| self.add_deck()) else {
+            return;
+        };
+        let mut table = vec![0u64; DECK_VTABLE_SIZE / 8];
+        if read_u64(deck) != Some(base + DECK_VTABLE) || !read(base + DECK_VTABLE, &mut table) {
+            return;
+        }
+        table[DECK_UPDATE] = deck_update as *const () as u64;
+        let bytes: Vec<u8> = table.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let ok = write(ours, &bytes) && write(deck, &ours.to_le_bytes());
+        vicehook::log(&format!("deck {deck:#x} playing our audio, ok {ok}"));
+    }
+
+    fn add_deck(&self) -> Option<u64> {
+        let base = BASE.load(Ordering::SeqCst);
+        let manager: Manager = unsafe { std::mem::transmute(base + MANAGER) };
+        let record: Record = unsafe { std::mem::transmute(base + RECORD) };
+        let prepare: Single = unsafe { std::mem::transmute(base + DECK_REQUEST) };
+        let add: AddDeck = unsafe { std::mem::transmute(base + DECK_ADD) };
+        let allocate: Allocate = unsafe { std::mem::transmute(base + ALLOCATE) };
+        let category = record(manager(RADIO_RECORDS), SONGS, CATEGORY);
+        let mut request = Request([0; 40]);
+        prepare(&raw mut request as u64);
+        request.0[REQUEST_CATEGORY] = category;
+        request.0[REQUEST_TRACK] = self.station + TRACK_AT;
+        let deck = Some(add(self.station, &mut request)).filter(|deck| *deck != 0)?;
+        write(deck + DECK_LENGTH, &ENDLESS.to_le_bytes());
+        let titles = allocate(8, 8);
+        if titles != 0 && read_u64(deck + DECK_TITLES) == Some(0) {
+            write(titles, &[0u32.to_le_bytes(), OUR_TEXT_ID.to_le_bytes()].concat());
+            write(deck + DECK_TITLES, &titles.to_le_bytes());
+            write(deck + DECK_TITLE_ROOM, &[1u32.to_le_bytes(), 1u32.to_le_bytes()].concat());
+        }
+        Some(deck)
+    }
+
+    fn release(&self) -> bool {
+        let base = BASE.load(Ordering::SeqCst);
+        let mut heard = false;
+        for deck in items(self.station).into_iter().filter(|deck| read_u64(*deck) == Some(self.station + VTABLE_AT)) {
+            write(deck, &(base + DECK_VTABLE).to_le_bytes());
+            heard |= sound_of(deck) != 0;
+        }
+        heard
     }
 
     pub fn show_logo(&self, pool: &Path) -> bool {
@@ -351,8 +315,7 @@ impl Radio {
         if read_u64(base + RADIO) != Some(self.manager) {
             return;
         }
-        if current_station() == self.station {
-            hand_over(self.station);
+        if self.release() || current_station() == self.station {
             vicehook::log("station playing at unload: kept for the next load");
             return;
         }
@@ -498,43 +461,6 @@ fn text_page() -> Option<u64> {
     Some(page)
 }
 
-fn hand_over(station: u64) {
-    let Some(data) = READS.lock().ok().and_then(|r| r.as_ref().map(Reads::packed)) else {
-        return;
-    };
-    let size = data.len() * 8;
-    let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x04) } as u64;
-    if memory == 0 {
-        return;
-    }
-    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-    if !write(memory, &bytes) || !write(station + HANDOVER, &memory.to_le_bytes()) {
-        unsafe { VirtualFree(memory as *mut c_void, 0, 0x8000) };
-    }
-}
-
-fn take_over(station: u64) -> usize {
-    let Some(memory) = read_u64(station + HANDOVER).filter(|m| *m != 0) else {
-        return 0;
-    };
-    write(station + HANDOVER, &0u64.to_le_bytes());
-    let count = read_u64(memory).unwrap_or(0).min(HANDOVER_MAX) as usize;
-    let mut data = vec![0u64; count * 4];
-    let read_ok = read(memory + 8, &mut data);
-    unsafe { VirtualFree(memory as *mut c_void, 0, 0x8000) };
-    let Ok(mut reads) = READS.lock() else {
-        return 0;
-    };
-    if !read_ok {
-        return 0;
-    }
-    let map = &mut reads.get_or_insert_default().map;
-    for entry in data.chunks_exact(4) {
-        map.entry(entry[0]).or_insert(((entry[1], entry[2], entry[3]), 0));
-    }
-    count
-}
-
 fn settings_hash(station: u64) -> Option<u32> {
     read_u32(read_u64(station + SETTINGS as u64)? + NAME as u64)
 }
@@ -553,69 +479,118 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes)
 }
 
-extern "system" fn apu_detour(handle: *mut c_void, command: *mut u8, total: *mut u32) -> i32 {
+fn track_record(hash: u32) -> Option<Vec<u8>> {
+    let base = BASE.load(Ordering::SeqCst);
+    let manager: Manager = unsafe { std::mem::transmute(base + MANAGER) };
+    let hash_of: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(base + HASH_OF) };
+    let chunk = read_u64(manager(SOUNDS) + CHUNKS)?;
+    let count = (read_u32(chunk + CHUNK_COUNT)? as usize).min(REFERENCE_MAX);
+    let mut names = vec![0u64; count];
+    if !read(read_u64(chunk + CHUNK_NAMES)?, &mut names) {
+        return None;
+    }
+    let sound = REFERENCE | names.iter().position(|name| *name as u32 == OUTSIDE_AUDIO)? as u32;
+    if hash_of(sound) != OUTSIDE_AUDIO {
+        return None;
+    }
+    let mut record = vec![0x0f, 0xaa, 0xaa, 0xaa, 0xaa, 0, 0, 0];
+    record.extend([hash, sound, u32::MAX].iter().flat_map(|v| v.to_le_bytes()));
+    Some(record)
+}
+
+fn build_ring(memory: u64) {
+    let base = BASE.load(Ordering::SeqCst);
+    let construct: Single = unsafe { std::mem::transmute(base + RING_CONSTRUCT) };
+    let build: Build = unsafe { std::mem::transmute(base + RING_BUILD) };
+    let ring = memory + RING_AT;
+    construct(ring);
+    write(ring + RING_OWNERS, &1u32.to_le_bytes());
+    build(ring, memory + DATA_AT, RING_SIZE, 1, 1);
+}
+
+extern "system" fn deck_update(deck: u64) -> i32 {
     INFLIGHT.fetch_add(1, Ordering::SeqCst);
-    let rc = apu_inner(handle, command, total);
+    let base = BASE.load(Ordering::Relaxed);
+    let original = read_u64(base + DECK_VTABLE + DECK_UPDATE as u64 * 8).unwrap_or(0);
+    let mut result = 0;
+    if original != 0 {
+        let update: DeckUpdate = unsafe { std::mem::transmute(original) };
+        result = update(deck);
+        stream(deck);
+    }
     INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    rc
+    result
 }
 
-fn apu_inner(handle: *mut c_void, command: *mut u8, total: *mut u32) -> i32 {
-    let original: ApuEnqueue = unsafe { std::mem::transmute(APU_ORIGINAL.load(Ordering::Relaxed) as usize) };
-    if command.is_null() {
-        return original(handle, command, total);
+fn stream(deck: u64) {
+    let base = BASE.load(Ordering::Relaxed);
+    let sound = sound_of(deck);
+    let Some(memory) = read_u64(deck).map(|table| table - VTABLE_AT).filter(|memory| sound != 0 && read_u64(memory + MARK_AT) == Some(MARK)) else {
+        return;
+    };
+    let kind = read_u64(sound + SOUND_RECORD).and_then(read_u32).unwrap_or(0) & 0xff;
+    let (Some(bucket), Some(index)) = (read_u32(sound + SOUND_BUCKET).map(|b| b as u8), read_u32(sound + SOUND_INDEX).map(|i| i as u16)) else {
+        return;
+    };
+    if kind != OUTSIDE_AUDIO_KIND || index == u16::MAX {
+        return;
     }
-    let field = |at: usize| unsafe { command.add(at).cast::<u32>().read_unaligned() };
-    let (kind, stream) = (field(0), field(4) as usize);
-    if stream >= STREAMS {
-        return original(handle, command, total);
-    }
-    if kind == ACTIVATE {
-        CHANNELS[stream].store(field(ACTIVATE_CHANNELS), Ordering::Relaxed);
-    }
-    if kind != PROCESS || !ours(stream) {
-        return original(handle, command, total);
-    }
-    let room = field(PROCESS_OUTPUT_LENGTH) as usize / 4;
-    let out = unsafe { command.add(PROCESS_OUTPUT).cast::<*mut u32>().read_unaligned() };
-    if out.is_null() || room == 0 || room > MAX_OUTPUT {
-        return original(handle, command, total);
-    }
-    let samples = unsafe { std::slice::from_raw_parts_mut(out, room) };
-    samples.fill(SENTINEL);
-    let rc = original(handle, command, total);
-    let channels = CHANNELS[stream].load(Ordering::Relaxed).clamp(1, 2) as usize;
-    let chunk = CHUNK.load(Ordering::Relaxed) as usize;
-    let split = channels == 2 && OPTIONS.load(Ordering::Relaxed) & DEINTERLEAVED_OUTPUT != 0 && room >= 2 * chunk;
-    let written = samples.iter().position(|s| *s == SENTINEL).unwrap_or(room);
-    let frames = if split { written.min(chunk) } else { written / channels };
-    FIRST.get_or_init(|| vicehook::log(&format!("first replaced output: stream {stream}, {channels} channels, {frames} frames, room {room}, split {split}")));
-    let fill: Fill = unsafe { std::mem::transmute(FILL.load(Ordering::Relaxed)) };
-    fill(stream as u32, frames, &mut |frame, left, right| {
-        let mut set = |at: usize, value: f32| {
-            if let Some(s) = samples.get_mut(at) {
-                *s = value.to_bits();
-            }
-        };
-        match (split, channels) {
-            (true, _) => {
-                set(frame, left);
-                set(chunk + frame, right);
-            }
-            (false, 2) => {
-                set(frame * 2, left);
-                set(frame * 2 + 1, right);
-            }
-            _ => set(frame, (left + right) * 0.5),
+    let ring = memory + RING_AT;
+    let slot: SoundSlot = unsafe { std::mem::transmute(base + SOUND_SLOT) };
+    match read_u64(slot(bucket, index)) {
+        Some(0) => {
+            let clear: Single = unsafe { std::mem::transmute(base + RING_CLEAR) };
+            let attach: Attach = unsafe { std::mem::transmute(base + SOUND_ATTACH) };
+            STREAM.fetch_add(1, Ordering::Relaxed);
+            clear(ring);
+            feed(ring);
+            let attached = attach(sound, ring, 2, RATE);
+            vicehook::log(&format!("sound {} attached {}", SOUND.fetch_add(1, Ordering::Relaxed) + 1, attached != 0));
         }
-    });
-    samples.iter_mut().filter(|s| **s == SENTINEL).for_each(|s| *s = 0);
-    rc
+        Some(current) if current == ring => feed(ring),
+        _ => {}
+    }
 }
 
-fn ours(stream: usize) -> bool {
-    let tag = TAGS[stream].load(Ordering::Relaxed);
-    tag != 0 && tag + FRESH_FOR >= TICK.load(Ordering::Relaxed)
+fn feed(ring: u64) {
+    let base = BASE.load(Ordering::Relaxed);
+    let (Some(held), Some(at), Some(data)) = (read_u32(ring + RING_HELD), read_u32(ring + RING_WRITE), read_u64(ring)) else {
+        return;
+    };
+    let room = RING_SIZE.saturating_sub(held) / FRAME * FRAME;
+    if room < RING_STEP || at >= RING_SIZE {
+        return;
+    }
+    let mut samples = vec![0i16; room as usize / 2];
+    let fill: Fill = unsafe { std::mem::transmute(FILL.load(Ordering::Relaxed)) };
+    fill(STREAM.load(Ordering::Relaxed), room as usize / FRAME as usize, &mut |frame, left, right| {
+        samples[frame * 2] = to_i16(left);
+        samples[frame * 2 + 1] = to_i16(right);
+    });
+    let buffer = unsafe { std::slice::from_raw_parts_mut(data as *mut i16, RING_SIZE as usize / 2) };
+    let next = wrap_in(buffer, at as usize / 2, &samples) as u32 * 2;
+    let lock: Single = unsafe { std::mem::transmute(base + LOCK) };
+    let unlock: Single = unsafe { std::mem::transmute(base + UNLOCK) };
+    lock(ring + RING_LOCK);
+    let held = read_u32(ring + RING_HELD).unwrap_or(0) + room;
+    write(ring + RING_WRITE, &[next.to_le_bytes(), held.to_le_bytes()].concat());
+    unlock(ring + RING_LOCK);
+}
+
+fn sound_of(deck: u64) -> u64 {
+    let find: Single = unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + SOUND_OF) };
+    find(deck + DECK_SOUND)
+}
+
+fn wrap_in(buffer: &mut [i16], at: usize, samples: &[i16]) -> usize {
+    let first = samples.len().min(buffer.len() - at);
+    buffer[at..at + first].copy_from_slice(&samples[..first]);
+    buffer[..samples.len() - first].copy_from_slice(&samples[first..]);
+    (at + samples.len()) % buffer.len()
+}
+
+pub fn to_i16(value: f32) -> i16 {
+    (value.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
 pub fn show_song(title: &str, artist: &str) -> bool {
@@ -623,17 +598,6 @@ pub fn show_song(title: &str, artist: &str) -> bool {
         let label = format!("{OUR_TEXT_ID}{suffix}");
         show_text(name_hash(&label), text) && show_text(exact_hash(&label), text)
     })
-}
-
-extern "system" fn track_text_detour(item: u64, a: u64, b: u64, c: u64) -> u64 {
-    if item != 0 && OUR_ITEMS.iter().any(|i| i.load(Ordering::Relaxed) == item) {
-        return u64::from(OUR_TEXT_ID);
-    }
-    INFLIGHT.fetch_add(1, Ordering::SeqCst);
-    let trampoline: Detour = unsafe { std::mem::transmute(TRACK_TRAMPOLINE.load(Ordering::Relaxed) as usize) };
-    let r = trampoline(item, a, b, c);
-    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    r
 }
 
 extern "system" fn text_detour(handle: u64, hash: u64, flag: u64, extra: u64) -> u64 {
@@ -652,83 +616,6 @@ extern "system" fn text_detour(handle: u64, hash: u64, flag: u64, extra: u64) ->
     r
 }
 
-extern "system" fn voice_detour(voice: u64, a: u64, b: u64, c: u64) -> u64 {
-    INFLIGHT.fetch_add(1, Ordering::SeqCst);
-    tag_voice(voice);
-    let trampoline: Detour = unsafe { std::mem::transmute(VOICE_TRAMPOLINE.load(Ordering::Relaxed) as usize) };
-    let r = trampoline(voice, a, b, c);
-    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    r
-}
-
-fn tag_voice(voice: u64) {
-    if voice == 0 {
-        return;
-    }
-    let at = |offset: usize| (voice as usize + offset) as *const u8;
-    let stream = unsafe { at(VOICE_APU_STREAM).cast::<u32>().read_unaligned() } as usize;
-    let current = unsafe { at(VOICE_CURRENT).cast::<i32>().read_unaligned() };
-    if stream >= STREAMS || !(0..2).contains(&current) {
-        return;
-    }
-    let cursor = unsafe { at(VOICE_BLOCKS + current as usize * BLOCK_DESCRIPTOR + DESCRIPTOR_CURSOR).cast::<u64>().read_unaligned() };
-    let Ok(ranges) = RANGES.try_lock() else {
-        return;
-    };
-    let mine = ranges.iter().any(|(from, to)| cursor >= *from && cursor < *to);
-    TAGS[stream].store(if mine { TICK.load(Ordering::Relaxed) } else { 0 }, Ordering::Relaxed);
-}
-
-extern "system" fn storage_detour(wrapper: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
-    INFLIGHT.fetch_add(1, Ordering::SeqCst);
-    WRAPPER.store(wrapper, Ordering::SeqCst);
-    let trampoline: StorageHelper = unsafe { std::mem::transmute(STORAGE_TRAMPOLINE.load(Ordering::Relaxed) as usize) };
-    let r = trampoline(wrapper, a, b, c, d, e, f, g);
-    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    r
-}
-
-extern "system" fn queue_detour(queue: u64, request: u64) -> u64 {
-    INFLIGHT.fetch_add(1, Ordering::SeqCst);
-    let mut fields = [0u64; 6];
-    if read(request, &mut fields) {
-        let (dest, size) = (fields[REQUEST_DEST], fields[REQUEST_SIZE] as u32);
-        let read_at = (fields[REQUEST_FILE], fields[REQUEST_OFFSET], u64::from(size));
-        if let (true, Ok(mut table)) = (size >= MIN_READ, READS.lock()) {
-            let reads = table.get_or_insert_default();
-            reads.add(dest, read_at);
-            let trimmed = RANGES.lock().is_ok_and(|ranges| reads.prune(&ranges));
-            drop(table);
-            if trimmed {
-                vicehook::log("read table trimmed, audio still playing kept");
-            }
-        }
-    }
-    let original: QueueEnqueue = unsafe { std::mem::transmute(QUEUE_ORIGINAL.load(Ordering::Relaxed) as usize) };
-    let r = original(queue, request);
-    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-    r
-}
-
-fn hook_queue(wrapper: u64) {
-    let Some(vtable) = read_u64(wrapper + 0x18).and_then(read_u64) else {
-        return;
-    };
-    let slot = vtable + QUEUE_ENQUEUE_SLOT;
-    let Some(original) = read_u64(slot).filter(|f| *f != 0) else {
-        return;
-    };
-    QUEUE_ORIGINAL.store(original, Ordering::SeqCst);
-    if put(slot, queue_detour as *const () as u64) {
-        QUEUE_SLOT.store(slot, Ordering::SeqCst);
-    }
-    let base = BASE.load(Ordering::SeqCst);
-    if STORAGE_TRAMPOLINE.swap(0, Ordering::SeqCst) != 0 {
-        restore(base + STORAGE_HELPER, &STORAGE_PROLOGUE);
-    }
-    vicehook::log(&format!("storage queue hooked {}", QUEUE_SLOT.load(Ordering::SeqCst) != 0));
-}
-
 fn items(station: u64) -> Vec<u64> {
     let count = read_u32(station + ITEM_COUNT as u64).unwrap_or(0).min(64) as usize;
     let mut list = vec![0u64; count];
@@ -736,66 +623,6 @@ fn items(station: u64) -> Vec<u64> {
         return Vec::new();
     }
     list
-}
-
-fn header_of(item: u64) -> Option<u64> {
-    let player = read_u64(item + ITEM_PLAYER).filter(|p| *p != 0)?;
-    let slot = read_u64(player + PLAYER_SLOT).filter(|s| *s != 0)?;
-    let entry = read_u64(slot + SLOT_ENTRY).filter(|e| *e != 0)?;
-    read_u64(entry + ENTRY_HEADER)
-}
-
-impl Track {
-    fn holds(&self, read: Read) -> bool {
-        let (file, header, header_size) = self.read;
-        let (other, offset, size) = read;
-        if file != other || offset <= header {
-            return false;
-        }
-        let at = offset - header;
-        match self.length {
-            Some(length) => at < length,
-            None => size <= BLOCK_SIZE && at < TRACK_SPAN && at % BLOCK_SIZE < header_size.max(MIN_HEADER),
-        }
-    }
-}
-
-impl Reads {
-    fn add(&mut self, dest: u64, read: Read) {
-        self.count += 1;
-        self.map.insert(dest, (read, self.count));
-    }
-
-    fn prune(&mut self, playing: &[(u64, u64)]) -> bool {
-        if self.map.len() <= READS_KEPT {
-            return false;
-        }
-        let recent = self.count.saturating_sub(READS_KEPT as u64 / 2);
-        self.map.retain(|dest, (_, number)| *number > recent || playing.iter().any(|(from, _)| from == dest));
-        true
-    }
-
-    fn packed(&self) -> Vec<u64> {
-        std::iter::once(self.map.len() as u64).chain(self.map.iter().flat_map(|(dest, ((file, offset, size), _))| [*dest, *file, *offset, *size])).collect()
-    }
-}
-
-fn track_length(header: &[u8]) -> Option<u64> {
-    let word = |at: usize| header.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
-    let long = |at: usize| header.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
-    if !header.starts_with(TRACK_MAGIC) {
-        return None;
-    }
-    let flags = word(6)?;
-    let count = u32_at(header, 8) as usize;
-    if count > header.len() {
-        return None;
-    }
-    let index = if flags & TRACK_INDEXED != 0 { 2 * count } else { 0 };
-    let tags = if flags & TRACK_TAGGED != 0 { 4 + 4 * count } else { 0 };
-    let ids = 16 + index + tags;
-    let chunks: usize = (0..count).map(|i| (u32_at(header, ids + 4 * i) >> 29) as usize).sum();
-    (0..chunks).map_while(|i| long(ids + 4 * count + 8 * i)).find(|chunk| chunk >> 56 == TRACK_DATA).map(|chunk| (chunk & 0xfff_ffff) + (chunk >> 28 & 0xfff_ffff))
 }
 
 fn inline(at: u64, prologue: &[u8], detour: u64, slot: &AtomicU64) -> bool {
@@ -849,18 +676,6 @@ fn patch_code(at: u64, bytes: &[u8]) -> bool {
     true
 }
 
-fn put(at: u64, value: u64) -> bool {
-    let mut old = 0u32;
-    unsafe {
-        if VirtualProtect(at as *mut c_void, 8, 0x04, &mut old) == 0 {
-            return false;
-        }
-        (at as *mut u64).write_volatile(value);
-        VirtualProtect(at as *mut c_void, 8, old, &mut old);
-    }
-    true
-}
-
 fn write(at: u64, bytes: &[u8]) -> bool {
     let mut done = 0usize;
     unsafe { WriteProcessMemory(GetCurrentProcess(), at as *mut c_void, bytes.as_ptr().cast(), bytes.len(), &mut done) != 0 && done == bytes.len() }
@@ -902,7 +717,6 @@ fn exact_hash(text: &str) -> u32 {
 unsafe extern "system" {
     fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
-    fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
     fn ReadProcessMemory(process: *mut c_void, at: *const c_void, out: *mut c_void, size: usize, done: *mut usize) -> i32;
     fn WriteProcessMemory(process: *mut c_void, at: *mut c_void, data: *const c_void, size: usize, done: *mut usize) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
@@ -919,55 +733,12 @@ mod tests {
         assert_eq!(name_hash("adder"), 0xB779A091);
     }
 
-    fn track(read: Read, length: Option<u64>) -> Track {
-        Track { read, length, seen: 0 }
-    }
-
     #[test]
-    fn a_block_belongs_to_the_track_its_header_starts() {
-        let start = track((7, 0x1000_0000, 0x6000), None);
-        assert!(start.holds((7, 0x1000_0000 + 0x3e0, BLOCK_SIZE)));
-        assert!(start.holds((7, 0x1000_0000 + 3 * BLOCK_SIZE + 0x700, BLOCK_SIZE)));
-        assert!(!start.holds((8, 0x1000_0000 + 0x3e0, BLOCK_SIZE)));
-        assert!(!start.holds((7, 0x1000_0000 + 0x7000, BLOCK_SIZE)));
-        assert!(!start.holds((7, 0x0FFF_0000, BLOCK_SIZE)));
-        let long = track((7, 0x1000_0000, 0x9000), None);
-        assert!(long.holds((7, 0x1000_0000 + 2 * BLOCK_SIZE + 0x8800, BLOCK_SIZE)));
-    }
-
-    #[test]
-    fn a_track_of_known_length_holds_blocks_of_any_size_up_to_its_end() {
-        let start = track((7, 0x1000_0000, 0x6000), Some(0x35_a000));
-        assert!(start.holds((7, 0x1000_0000 + 0x70 + 0x1b_9000, 0x1a_0000)));
-        assert!(start.holds((7, 0x1000_0000 + 0x70 + 0x1_e000, 0x1_e000)));
-        assert!(!start.holds((7, 0x1000_0000 + 0x35_a000, BLOCK_SIZE)));
-        assert!(!start.holds((7, 0x1000_0000, 0x6000)));
-    }
-
-    #[test]
-    fn a_track_header_tells_the_length_of_its_file() {
-        let chunk = |kind: u64, size: u64, at: u64| (kind << 56 | size << 28 | at).to_le_bytes();
-        let mut header = b"ADAT".to_vec();
-        header.extend([1, 0, 0x25, 0xff, 2, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 3, 0]);
-        header.extend([0u8; 12]);
-        header.extend(0x6000_0000u32.to_le_bytes());
-        header.extend(0x1d47_162bu32.to_le_bytes());
-        header.extend([chunk(0x48, 0x1c, 0x44), chunk(0x55, 0x4_0800, 0x60), chunk(0xa3, 4, 0x40)].concat());
-        assert_eq!(track_length(&header), Some(0x4_0860));
-        assert_eq!(track_length(&header[..0x30]), None);
-        assert_eq!(track_length(&[0; 0x40]), None);
-    }
-
-    #[test]
-    fn a_full_read_table_keeps_the_audio_still_playing() {
-        let mut reads = Reads::default();
-        reads.add(1, (7, 0x100, BLOCK_SIZE));
-        for dest in 0..4 * READS_KEPT as u64 {
-            reads.add(0x1000 + dest, (9, dest, 0x1000));
-            reads.prune(&[(1, 1 + BLOCK_SIZE)]);
-        }
-        assert_eq!(reads.map.get(&1).map(|r| r.0), Some((7, 0x100, BLOCK_SIZE)));
-        assert!(reads.map.contains_key(&(0x1000 + 4 * READS_KEPT as u64 - 1)));
-        assert!(reads.map.len() <= READS_KEPT + 1);
+    fn audio_wraps_at_the_end_of_the_ring() {
+        let mut ring = [0i16; 8];
+        assert_eq!(wrap_in(&mut ring, 6, &[1, 2, 3, 4]), 2);
+        assert_eq!(ring, [3, 4, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(wrap_in(&mut ring, 2, &[5; 6]), 0);
+        assert_eq!(ring, [3, 4, 5, 5, 5, 5, 5, 5]);
     }
 }

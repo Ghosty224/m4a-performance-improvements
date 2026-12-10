@@ -87,7 +87,6 @@ extern "C" fn script_main() {
     let mut was_tuned = false;
     while !SHUTDOWN.load(Ordering::SeqCst) {
         vicehook::wait(0);
-        larp::tick();
         let Ok(mut radio) = RADIO.lock() else {
             continue;
         };
@@ -98,7 +97,7 @@ extern "C" fn script_main() {
         let Some(ours) = radio.as_ref() else {
             continue;
         };
-        larp::follow(ours.station);
+        ours.play();
         let tuned = larp::current_station() == ours.station;
         let keys = std::mem::take(&mut *KEYS.lock().unwrap_or_else(|e| e.into_inner()));
         if tuned && !station.fed() {
@@ -235,10 +234,9 @@ pub extern "C" fn viceradio_read(out: *mut i16, frames: u32, cursor: *mut u64) -
         return 0;
     }
     let samples = unsafe { std::slice::from_raw_parts_mut(out, frames as usize * 2) };
-    let to_i16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
     let (next, count) = station.read(unsafe { cursor.read() }, frames as usize, |frame, left, right| {
-        samples[frame * 2] = to_i16(left);
-        samples[frame * 2 + 1] = to_i16(right);
+        samples[frame * 2] = larp::to_i16(left);
+        samples[frame * 2 + 1] = larp::to_i16(right);
     });
     unsafe { cursor.write(next) };
     count as u32
