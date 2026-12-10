@@ -106,3 +106,7 @@ The station is the host's for everyone. The guest needs ViceRadio installed, but
 - Which car is tuned to the station needs nothing from here: its hash, `joaat("viceradio")`, is the same on every PC and
   works with the game's own radio natives. Do not force a track or a time on it as with the game's stations: the game
   only sees the track lists it borrowed, and the feed already keeps everyone in step.
+
+## License
+
+AGPL-3.0-only ([LICENSE](LICENSE)).
