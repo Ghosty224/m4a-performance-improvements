@@ -137,6 +137,7 @@ impl Shown {
             vicehook::log(&tuned.map_or("tuned out".into(), |hash| format!("tuned in to station {hash:08x}")));
         }
         if let Some(station) = stations.iter().find(|station| Some(station.hash) == tuned) {
+            station.want();
             self.show_song(radio, station, true);
         }
         self.next = (self.next + 1) % stations.len().max(1);
