@@ -25,6 +25,7 @@ pub struct State {
 const VERSION: u32 = 1;
 const TEXT: usize = 128;
 const NAME: &str = "VICERADIO";
+const TITLE: &str = "ViceRadio";
 const CONFIG_FILE: &str = "viceradio.ini";
 const EVERY: Duration = Duration::from_secs(5);
 const SOURCE_LIBRARY: u32 = 0;
@@ -89,7 +90,7 @@ extern "C" fn script_main() {
         };
         if radio.is_none() && last_try.is_none_or(|at| at.elapsed() >= EVERY) {
             last_try = Some(Instant::now());
-            *radio = larp::Radio::add(NAME);
+            *radio = larp::Radio::add(NAME, TITLE);
         }
         let Some(ours) = radio.as_ref() else {
             continue;
@@ -110,6 +111,7 @@ extern "C" fn script_main() {
         let playing = station.now_playing();
         if let Some(now) = playing.as_ref().filter(|now| now.number != song) {
             song = now.number;
+            larp::show_song(&now.title, &now.artist);
             if tuned {
                 vicehook::notify(&describe(now));
             }

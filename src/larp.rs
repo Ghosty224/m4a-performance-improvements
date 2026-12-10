@@ -28,12 +28,29 @@ const VOICE_UPDATE: u64 = 0x04E6_4710;
 const VOICE_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x58];
 
 
+const TEXT_FIND: u64 = 0x0375_80D0;
+const TEXT_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78];
+const TEXT_SAMPLE: u32 = 0xF399_2334;
+const TEXT_SLOTS: usize = 8;
+const TEXT_KEEP: u64 = 0x40;
+const KEEP_CODE: [u8; 4] = [0x48, 0x89, 0xc8, 0xc3];
+const TEXT_ENTRIES: u64 = 0x80;
+const TEXT_STRINGS: u64 = 0x100;
+const TEXT_MAX: usize = 0x100;
+const CURRENT_ITEM: u64 = 0x0510_3000;
+const TRACK_TEXT_ID: u64 = 0x0246_2C30;
+const TRACK_TEXT_PROLOGUE: [u8; 17] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xce, 0xff, 0x90, 0x88, 0x00, 0x00, 0x00];
+const OUR_TEXT_ID: u32 = 1_986_622_309;
+const INFO: u64 = 0x8;
+const INFO_COUNT: u64 = 0x10;
+const INFO_ENTRY: usize = 0x18;
 const LIST: u64 = 0x40;
 const COUNT: u64 = 0x840;
 const WHEEL: u64 = 0x964;
 const CHANGED: u64 = 0x978;
 const CURRENT: u64 = 0xF60;
-const STATION_SIZE: usize = 0x660;
+const STATION_CONSTRUCT: u64 = 0x0198_4410;
+const STATION_INIT: u64 = 0x0242_ECB0;
 const SETTINGS: usize = 0x360;
 const SETTINGS_AT: u64 = 0x800;
 const HANDOVER: u64 = 0xF00;
@@ -45,12 +62,6 @@ const SPEECH_COUNT: usize = 0x38;
 const TRACK_COUNT: usize = 0x3c;
 const ITEM_COUNT: usize = 0x14;
 const ITEMS: usize = 0x20;
-const ITEMS_END: usize = 0x120;
-const HISTORY: usize = 0x1c8;
-const POSITION: usize = 0x3a0;
-const NO_POSITION: u64 = 0xBFF0_0000_0000_0000;
-const SELF: [(usize, usize); 4] = [(0, 0), (0x18, 0x20), (0x190, 0x198), (0x268, 0x270)];
-const FRESH: [(usize, usize); 7] = [(0x120, 0x158), (0x168, 0x188), (0x198, 0x260), (0x270, 0x340), (0x350, 0x360), (0x390, 0x3a8), (0x3e8, 0x600)];
 const ITEM_PLAYER: u64 = 0x318;
 const PLAYER_SLOT: u64 = 0x48;
 const SLOT_ENTRY: u64 = 0x8;
@@ -107,6 +118,11 @@ static FIRST: OnceLock<()> = OnceLock::new();
 static READS: Mutex<Option<HashMap<u64, Read>>> = Mutex::new(None);
 static RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static STARTS: Mutex<Vec<(u64, Read, u32)>> = Mutex::new(Vec::new());
+static TEXT_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
+static TEXT_PAGE: AtomicU64 = AtomicU64::new(0);
+static TRACK_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
+static OUR_ITEMS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static TEXTS: [(AtomicU32, AtomicU64); 8] = [const { (AtomicU32::new(0), AtomicU64::new(0)) }; 8];
 
 pub fn install(base: u64, fill: Fill) -> bool {
     BASE.store(base, Ordering::SeqCst);
@@ -133,6 +149,10 @@ pub fn install(base: u64, fill: Fill) -> bool {
         return false;
     };
     VOICE_TRAMPOLINE.store(voice, Ordering::SeqCst);
+    match inline(base + TRACK_TEXT_ID, &TRACK_TEXT_PROLOGUE, track_text_detour as *const () as u64) {
+        Some(track) => TRACK_TRAMPOLINE.store(track, Ordering::SeqCst),
+        None => vicehook::log("the track text lookup does not match this game build: no song titles"),
+    }
     APU_ORIGINAL.store(apu, Ordering::SeqCst);
     if !put(base + IAT_APU_ENQUEUE, apu_detour as *const () as u64) {
         APU_ORIGINAL.store(0, Ordering::SeqCst);
@@ -173,6 +193,11 @@ pub fn follow(station: u64) -> usize {
     drop(kept);
     let ranges: Vec<(u64, u64)> = reads.iter().filter(|(_, read)| starts.iter().any(|start| in_track(*start, **read))).map(|(dest, _)| (*dest, dest + BLOCK_SIZE)).collect();
     drop(guard);
+    let current: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BASE.load(Ordering::SeqCst) + CURRENT_ITEM) };
+    let ours: Vec<u64> = items(station).into_iter().chain([current(station)]).collect();
+    for (slot, item) in OUR_ITEMS.iter().zip(ours.into_iter().chain(std::iter::repeat(0))) {
+        slot.store(item, Ordering::SeqCst);
+    }
     let found = ranges.len();
     if let Ok(mut r) = RANGES.lock() {
         *r = ranges;
@@ -208,6 +233,12 @@ pub fn uninstall() {
     if VOICE_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
         restore(base + VOICE_UPDATE, &VOICE_PROLOGUE);
     }
+    if TEXT_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
+        restore(base + TEXT_FIND, &TEXT_PROLOGUE);
+    }
+    if TRACK_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
+        restore(base + TRACK_TEXT_ID, &TRACK_TEXT_PROLOGUE);
+    }
     let slot = QUEUE_SLOT.swap(0, Ordering::SeqCst);
     if slot != 0 {
         put(slot, QUEUE_ORIGINAL.load(Ordering::SeqCst));
@@ -226,7 +257,7 @@ pub fn uninstall() {
 }
 
 impl Radio {
-    pub fn add(name: &str) -> Option<Radio> {
+    pub fn add(name: &str, title: &str) -> Option<Radio> {
         let base = BASE.load(Ordering::SeqCst);
         let manager = read_u64(base + RADIO).filter(|m| *m != 0)?;
         let count = read_u32(manager + COUNT)?;
@@ -243,18 +274,12 @@ impl Radio {
         let hash = name_hash(name);
         if let Some(&station) = list[..count as usize].iter().find(|s| settings_hash(**s) == Some(hash)) {
             vicehook::log(&format!("station {name} kept from the last load, {} track headers handed over", take_over(station)));
+            present(manager, hash, title);
             return Some(Radio { manager, station });
         }
-        let candidates: Vec<(u64, [u8; STATION_SIZE], Vec<u8>)> = list[1..wheel as usize].iter().copied().filter(|s| *s != current).filter_map(|s| {
-            let object = station_object(s)?;
-            Some((s, object, settings_record(u64_at(&object, SETTINGS))?))
-        }).collect();
-        let Some((template, mut object, mut settings)) = candidates.into_iter().max_by_key(|(_, _, settings)| (u32_at(settings, SPEECH_COUNT) == 0, u32_at(settings, TRACK_COUNT))) else {
-            vicehook::log("no idle wheel station to copy: no station added");
-            return None;
-        };
-        let Some(fresh) = list[wheel as usize..count as usize].iter().copied().filter_map(station_object).find(is_fresh) else {
-            vicehook::log("no unplayed station to take a fresh state from: no station added");
+        let candidates: Vec<(u64, Vec<u8>)> = list[1..wheel as usize].iter().copied().filter(|s| *s != current).filter_map(|s| Some((s, settings_record(read_u64(s + SETTINGS as u64)?)?))).collect();
+        let Some((template, mut settings)) = candidates.into_iter().max_by_key(|(_, settings)| (u32_at(settings, SPEECH_COUNT) == 0, u32_at(settings, TRACK_COUNT))) else {
+            vicehook::log("no idle wheel station to take track lists from: no station added");
             return None;
         };
         let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x04) } as u64;
@@ -262,28 +287,24 @@ impl Radio {
             return None;
         }
         let (station, copy) = (memory, memory + SETTINGS_AT);
-        for (from, to) in FRESH {
-            object[from..to].copy_from_slice(&fresh[from..to]);
-        }
-        object[ITEM_COUNT..ITEM_COUNT + 4].fill(0);
-        object[ITEMS..ITEMS_END].fill(0);
-        for (at, to) in SELF {
-            object[at..at + 8].copy_from_slice(&(station + to as u64).to_le_bytes());
-        }
-        object[SETTINGS..SETTINGS + 8].copy_from_slice(&copy.to_le_bytes());
         let last = list[..count as usize].iter().filter_map(|s| read_u64(s + SETTINGS as u64)).filter_map(|at| read_u32(at + ORDER as u64)).max().unwrap_or(0);
         settings[NAME..NAME + 4].copy_from_slice(&hash.to_le_bytes());
         settings[ORDER..ORDER + 4].copy_from_slice(&(last + ORDER_STEP).to_le_bytes());
-        if !write(copy, &settings) || !write(station, &object) {
+        if !write(copy, &settings) {
             return None;
         }
+        let construct: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(base + STATION_CONSTRUCT) };
+        let init: extern "system" fn(u64) = unsafe { std::mem::transmute(base + STATION_INIT) };
+        construct(station, copy);
+        init(station);
         let moved = list[wheel as usize];
         let ok = write(manager + LIST + u64::from(count) * 8, &moved.to_le_bytes())
             && write(manager + COUNT, &(count + 1).to_le_bytes())
             && write(manager + LIST + u64::from(wheel) * 8, &station.to_le_bytes())
             && write(manager + WHEEL, &(wheel + 1).to_le_bytes())
             && write(manager + CHANGED, &[1]);
-        vicehook::log(&format!("station {name} added at {wheel} as {station:#x}, a copy of {template:#x} ({} tracks, {} speech refs), ok {ok}", u32_at(&settings, TRACK_COUNT), u32_at(&settings, SPEECH_COUNT)));
+        present(manager, hash, title);
+        vicehook::log(&format!("station {name} built at {wheel} as {station:#x}, track lists of {template:#x} ({} lists, {} speech refs), ok {ok}", u32_at(&settings, TRACK_COUNT), u32_at(&settings, SPEECH_COUNT)));
         Some(Radio { manager, station })
     }
 
@@ -310,12 +331,107 @@ impl Radio {
         list.remove(at);
         list.push(0);
         let bytes: Vec<u8> = list.iter().flat_map(|s| s.to_le_bytes()).collect();
+        withdraw_info(self.manager, settings_hash(self.station).unwrap_or(0));
         let ok = write(self.manager + LIST, &bytes)
             && write(self.manager + COUNT, &(count - 1).to_le_bytes())
             && write(self.manager + WHEEL, &(if (at as u32) < wheel { wheel - 1 } else { wheel }).to_le_bytes())
             && write(self.manager + CHANGED, &[1]);
         vicehook::log(&format!("station removed ok {ok}"));
     }
+}
+
+fn present(manager: u64, hash: u32, title: &str) {
+    let info = add_info(manager, hash);
+    let text = show_text(hash, title);
+    vicehook::log(&format!("station info {info}, name {title:?} {text}"));
+}
+
+fn add_info(manager: u64, hash: u32) -> bool {
+    let (Some(table), Some(count)) = (read_u64(manager + INFO), read_u32(manager + INFO_COUNT).map(|c| c & 0xffff)) else {
+        return false;
+    };
+    let mut entries = vec![0u8; count as usize * INFO_ENTRY];
+    if table == 0 || !read(table, &mut entries) {
+        return false;
+    }
+    if entries.chunks(INFO_ENTRY).any(|e| u32_at(e, 0) == hash) {
+        return true;
+    }
+    let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), entries.len() + INFO_ENTRY, 0x3000, 0x04) } as u64;
+    if memory == 0 {
+        return false;
+    }
+    let mut ours = [0u8; INFO_ENTRY];
+    ours[0..4].copy_from_slice(&hash.to_le_bytes());
+    ours[4..8].copy_from_slice(&hash.to_le_bytes());
+    entries.extend_from_slice(&ours);
+    let size = (count + 1) as u16;
+    write(memory, &entries) && write(manager + INFO, &memory.to_le_bytes()) && write(manager + INFO_COUNT, &[size.to_le_bytes(), size.to_le_bytes()].concat())
+}
+
+fn withdraw_info(manager: u64, hash: u32) {
+    let (Some(table), Some(count)) = (read_u64(manager + INFO), read_u32(manager + INFO_COUNT).map(|c| c & 0xffff)) else {
+        return;
+    };
+    if count == 0 || read_u32(table + u64::from(count - 1) * INFO_ENTRY as u64) != Some(hash) {
+        return;
+    }
+    write(manager + INFO_COUNT, &((count - 1) as u16).to_le_bytes());
+}
+
+fn show_text(hash: u32, text: &str) -> bool {
+    let Some(page) = text_page() else {
+        return false;
+    };
+    let Some(slot) = TEXTS.iter().position(|(h, _)| h.load(Ordering::SeqCst) == hash).or_else(|| TEXTS.iter().position(|(h, _)| h.load(Ordering::SeqCst) == 0)) else {
+        return false;
+    };
+    let entry = page + TEXT_ENTRIES + slot as u64 * 0x10;
+    let string = page + TEXT_STRINGS + slot as u64 * TEXT_MAX as u64;
+    let mut bytes: Vec<u8> = text.bytes().take(TEXT_MAX - 1).collect();
+    bytes.push(0);
+    if !write(string, &bytes) || !write(entry, &[page.to_le_bytes(), string.to_le_bytes()].concat()) {
+        return false;
+    }
+    TEXTS[slot].1.store(entry, Ordering::SeqCst);
+    TEXTS[slot].0.store(hash, Ordering::SeqCst);
+    if TEXT_TRAMPOLINE.load(Ordering::SeqCst) != 0 {
+        return true;
+    }
+    let base = BASE.load(Ordering::SeqCst);
+    let Some(trampoline) = inline(base + TEXT_FIND, &TEXT_PROLOGUE, text_detour as *const () as u64) else {
+        vicehook::log("the text lookup does not match this game build: no station name");
+        return false;
+    };
+    TEXT_TRAMPOLINE.store(trampoline, Ordering::SeqCst);
+    true
+}
+
+fn text_page() -> Option<u64> {
+    let page = TEXT_PAGE.load(Ordering::SeqCst);
+    if page != 0 {
+        return Some(page);
+    }
+    let base = BASE.load(Ordering::SeqCst);
+    let find: Detour = unsafe { std::mem::transmute(base + TEXT_FIND) };
+    let mut handle: [u32; 2] = [0, 0xffff_ffff];
+    let sample = find(handle.as_mut_ptr() as u64, u64::from(TEXT_SAMPLE), 1, 0);
+    let mut table = [0u64; TEXT_SLOTS];
+    if sample == 0 || !read(read_u64(sample)?, &mut table) {
+        vicehook::log("no sample text entry: no station name");
+        return None;
+    }
+    let page = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x40) } as u64;
+    if page == 0 {
+        return None;
+    }
+    table[0] = page + TEXT_KEEP;
+    let vtable: Vec<u8> = table.iter().flat_map(|f| f.to_le_bytes()).collect();
+    if !write(page, &vtable) || !write(page + TEXT_KEEP, &KEEP_CODE) {
+        return None;
+    }
+    TEXT_PAGE.store(page, Ordering::SeqCst);
+    Some(page)
 }
 
 fn hand_over(station: u64) {
@@ -361,18 +477,6 @@ fn settings_hash(station: u64) -> Option<u32> {
     read_u32(read_u64(station + SETTINGS as u64)? + NAME as u64)
 }
 
-fn station_object(station: u64) -> Option<[u8; STATION_SIZE]> {
-    let mut object = [0u8; STATION_SIZE];
-    if station == 0 || !read(station, &mut object) {
-        return None;
-    }
-    SELF.iter().all(|(at, to)| u64_at(&object, *at) == station + *to as u64).then_some(object)
-}
-
-fn is_fresh(object: &[u8; STATION_SIZE]) -> bool {
-    u64_at(object, HISTORY) == 0 && u64_at(object, POSITION) == NO_POSITION
-}
-
 fn settings_record(at: u64) -> Option<Vec<u8>> {
     let mut data = vec![0u8; SETTINGS_MAX];
     if at == 0 || !read(at, &mut data) {
@@ -385,10 +489,6 @@ fn settings_record(at: u64) -> Option<Vec<u8>> {
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes)
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    bytes.get(at..at + 8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
 }
 
 extern "system" fn apu_detour(handle: *mut c_void, command: *mut u8, total: *mut u32) -> i32 {
@@ -455,6 +555,36 @@ fn apu_inner(handle: *mut c_void, command: *mut u8, total: *mut u32) -> i32 {
 fn ours(stream: usize) -> bool {
     let tag = TAGS[stream].load(Ordering::Relaxed);
     tag != 0 && tag + FRESH_FOR >= TICK.load(Ordering::Relaxed)
+}
+
+pub fn show_song(title: &str, artist: &str) -> bool {
+    [("S", title), ("A", artist)].iter().all(|(suffix, text)| {
+        let label = format!("{OUR_TEXT_ID}{suffix}");
+        show_text(name_hash(&label), text) && show_text(exact_hash(&label), text)
+    })
+}
+
+extern "system" fn track_text_detour(item: u64, a: u64, b: u64, c: u64) -> u64 {
+    if item != 0 && OUR_ITEMS.iter().any(|i| i.load(Ordering::Relaxed) == item) {
+        return u64::from(OUR_TEXT_ID);
+    }
+    INFLIGHT.fetch_add(1, Ordering::SeqCst);
+    let trampoline: Detour = unsafe { std::mem::transmute(TRACK_TRAMPOLINE.load(Ordering::Relaxed) as usize) };
+    let r = trampoline(item, a, b, c);
+    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    r
+}
+
+extern "system" fn text_detour(handle: u64, hash: u64, flag: u64, extra: u64) -> u64 {
+    let hash = hash as u32;
+    if let Some((_, entry)) = TEXTS.iter().find(|(h, _)| hash != 0 && h.load(Ordering::Relaxed) == hash) {
+        return entry.load(Ordering::Relaxed);
+    }
+    INFLIGHT.fetch_add(1, Ordering::SeqCst);
+    let trampoline: Detour = unsafe { std::mem::transmute(TEXT_TRAMPOLINE.load(Ordering::Relaxed) as usize) };
+    let r = trampoline(handle, u64::from(hash), flag, extra);
+    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    r
 }
 
 extern "system" fn voice_detour(voice: u64, a: u64, b: u64, c: u64) -> u64 {
@@ -630,8 +760,12 @@ fn read_u32(at: u64) -> Option<u32> {
 }
 
 pub fn name_hash(text: &str) -> u32 {
+    exact_hash(&text.to_ascii_lowercase())
+}
+
+fn exact_hash(text: &str) -> u32 {
     let mut hash = 0u32;
-    for byte in text.to_ascii_lowercase().bytes() {
+    for byte in text.bytes() {
         hash = hash.wrapping_add(u32::from(byte));
         hash = hash.wrapping_add(hash << 10);
         hash ^= hash >> 6;
