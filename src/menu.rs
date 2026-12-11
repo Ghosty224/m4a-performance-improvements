@@ -350,7 +350,9 @@ impl Menu {
     fn rebuild(&mut self) {
         let config = stations::config();
         let items = items(&config);
-        self.item = self.item.min(items.len().saturating_sub(1));
+        let chosen = self.view.items.get(self.item).map(|item| (std::mem::discriminant(&item.kind), item.title.clone()));
+        let kept = chosen.and_then(|chosen| items.iter().position(|item| (std::mem::discriminant(&item.kind), item.title.clone()) == chosen));
+        self.item = kept.unwrap_or(self.item).min(items.len().saturating_sub(1));
         let rows = items.get(self.item).map(|item| rows(&item.kind, &config)).unwrap_or_default();
         self.row = self.row.min(rows.len().saturating_sub(1));
         self.view = View { built: Some(Instant::now()), items, rows };
