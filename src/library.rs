@@ -45,7 +45,7 @@ pub struct Decoder {
     pending: [Vec<f32>; CHANNELS],
 }
 
-const EXTENSIONS: [&str; 2] = ["flac", "mp3"];
+const EXTENSIONS: [&str; 3] = ["flac", "mp3", "m4a"];
 const RESAMPLE_FRAMES: usize = 1024;
 const RESAMPLE_PARTS: usize = 2;
 
@@ -285,5 +285,18 @@ mod tests {
     #[test]
     fn samples_keep_their_level_and_clip_instead_of_wrapping() {
         assert_eq!(interleave(&[0.5, 2.0], &[-1.0, -2.0]), [16384, i16::MIN, i16::MAX, i16::MIN]);
+    }
+}
+
+#[cfg(test)]
+mod m4a_format_tests {
+    use super::*;
+    #[test]
+    fn scanner_accepts_m4a_and_existing_formats() {
+        for file in ["song.m4a", "song.M4A", "song.flac", "song.MP3"] {
+            assert!(is_song(Path::new(file)), "{file}");
+        }
+        assert!(!is_song(Path::new("song.m4p")));
+        assert!(!is_song(Path::new("song.txt")));
     }
 }

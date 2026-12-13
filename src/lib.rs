@@ -98,15 +98,22 @@ extern "C" fn run() {
     let mut keyboard = Keyboard::default();
     let mut menu = Menu::default();
     let mut shown = Shown::default();
+    let mut last_shown: Option<Instant> = None;
+    vicehook::log("ViceRadio M4A performance V2: station refresh 100 ms, bulk PCM copy, song toast disabled");
     while !SHUTDOWN.load(Ordering::SeqCst) {
         vicehook::wait(0);
         keyboard.update();
         menu.update(&keyboard);
-        let Ok(mut radio) = RADIO.lock() else {
-            continue;
-        };
-        shown.update(radio.get_or_insert_default());
-        if !menu.is_open() {
+        // Keep input and menu drawing frame-driven; station bookkeeping need not be.
+        let key_pressed = !keyboard.pressed().is_empty();
+        if key_pressed || last_shown.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            let Ok(mut radio) = RADIO.lock() else {
+                continue;
+            };
+            shown.update(radio.get_or_insert_default());
+            last_shown = Some(Instant::now());
+        }
+        if !menu.is_open() && key_pressed {
             skip_songs(&keyboard, shown.tuned);
         }
     }
@@ -158,9 +165,8 @@ impl Shown {
         if self.songs.get(&station.hash) == Some(&name) || !radio.show_song(station.hash, &song.title, &song.artist) {
             return;
         }
-        if heard {
-            vicehook::notify(&name);
-        }
+        // Keep native wheel metadata, but suppress the extra ViceHook song toast.
+        let _ = heard;
         self.songs.insert(station.hash, name);
     }
 }

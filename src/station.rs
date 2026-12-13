@@ -200,9 +200,18 @@ impl Audio {
     }
 
     fn copy(&self, from: u64, out: &mut [i16]) {
-        for (sample, kept) in out.iter_mut().zip(self.samples.range(self.index(from)..)) {
-            *sample = *kept;
-        }
+        // VecDeque can wrap. Copy its two contiguous slices without allocating.
+        let index = self.index(from);
+        let (first, second) = self.samples.as_slices();
+        let (first, second) = if index < first.len() {
+            (&first[index..], second)
+        } else {
+            (&second[index - first.len()..], &[][..])
+        };
+        let n = out.len().min(first.len());
+        out[..n].copy_from_slice(&first[..n]);
+        let m = (out.len() - n).min(second.len());
+        out[n..n + m].copy_from_slice(&second[..m]);
     }
 
     fn index(&self, at: u64) -> usize {
@@ -315,5 +324,30 @@ mod tests {
         let (at, slot) = state.next_to_decode(now()).unwrap();
         assert!(at <= now() + SKIP_DELAY);
         assert!(slot.song != heard.song || slot.first > heard.first);
+    }
+}
+
+
+#[cfg(test)]
+mod performance_copy_tests {
+    use super::*;
+    #[test]
+    fn bulk_copy_matches_iterator_even_when_wrapped() {
+        let mut samples = VecDeque::with_capacity(16);
+        samples.extend(0i16..16);
+        samples.drain(..10);
+        samples.extend(16i16..24);
+        let audio = Audio { start: 50, samples, listener: None };
+        for from in 48..65 {
+            for size in 0..20 {
+                let mut expected = vec![-1; size];
+                for (dst, src) in expected.iter_mut().zip(audio.samples.range(audio.index(from)..)) {
+                    *dst = *src;
+                }
+                let mut actual = vec![-1; size];
+                audio.copy(from, &mut actual);
+                assert_eq!(actual, expected, "from={from}, size={size}");
+            }
+        }
     }
 }
