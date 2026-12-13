@@ -1,6 +1,21 @@
-# ViceRadio
+<p align="center">
+  <img src="assets/readme/banner.png" alt="ViceRadio: your own radio stations" width="100%">
+</p>
 
-A ViceHook plugin for GTA VI in LarpCity that adds your own radio stations to the wheel and plays your music on them.
+<p align="center">
+  <img src="https://img.shields.io/badge/for-GTA_VI-ff5d73?style=for-the-badge&labelColor=4a1a6b" alt="For GTA VI">
+  <img src="https://img.shields.io/badge/ViceHook-0.3.2%2B-ffd23f?style=for-the-badge&labelColor=4a1a6b" alt="ViceHook 0.3.2 or later">
+  <img src="https://img.shields.io/badge/FLAC_%7C_MP3-2fe6d0?style=for-the-badge" alt="FLAC and MP3">
+  <img src="https://img.shields.io/badge/license-AGPL--3.0-fff4e0?style=for-the-badge&labelColor=4a1a6b" alt="AGPL-3.0">
+</p>
+
+<h1 align="center">ViceRadio</h1>
+
+<p align="center">
+  A ViceHook plugin for GTA VI that adds your own radio stations to the wheel and plays your music on them.
+</p>
+
+## On the air
 
 - Up to 100 stations, each with its own name, logo and folders. They are stations of their own, added beside the
   game's: none is replaced. Their names, logos, song titles and artists show on the wheel.
@@ -11,18 +26,22 @@ A ViceHook plugin for GTA VI in LarpCity that adds your own radio stations to th
   is worked out from the clock, so only the stations someone hears are decoded.
 - FLAC and MP3, any number of folders per station, scanned recursively, shuffled without repeats until every song has
   played.
-- A menu in the game to make and change stations, and in co-op with ViceTwice both players hear each other's stations.
+- A menu in the game to make and change stations.
 
 ## Install
 
-It needs LarpCity with ViceHook 0.3.2 or later, on the Xbox Series build 1.0.2.1.
+It needs ViceHook 0.3.2 or later.
 
-Copy `viceradio.asi` from the release's zip into `%LOCALAPPDATA%\CNF-Larp-Community\mods`. With nothing else, a
-station called My Radio plays your Windows Music folder.
+Copy `viceradio.asi` from the release's zip into ViceHook's mods folder. With nothing else, a station called My Radio plays your Windows Music folder.
 
 ## The menu
 
-Press `Home` in the game. On the left are your stations, then your friend's in co-op, then Add a station and Settings.
+<p align="center">
+  <img src="assets/readme/menu.png" alt="The ViceRadio menu: stations on the left, the chosen station and its settings on the right" width="100%">
+  <br><sub>Illustration</sub>
+</p>
+
+Press `Home` in the game. On the left are your stations, then Add a station and Settings.
 On the right is the chosen station: its logo, the song playing, and what can be changed.
 
 - Arrow keys and `Enter`, `Esc` to go back or close. Once the menu is open the pad's d-pad, A and B work too.
@@ -87,6 +106,10 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Install
 
 `build.ps1` makes the files to release in `target\publish`: the plugin, without your Windows user name in it, and its
 zip. `-Install` also copies it to the mods folder, even while the game runs: reload the plugins to use it.
+
+Pushing a tag `vX.Y.Z` to GitHub releases it: the Release workflow tests, builds and publishes the zip, with the tag's
+message as notes. The tag must match the version in `Cargo.toml`. A tag pushed before the workflow existed is released
+from the Actions tab: Release, Run workflow, with the tag.
 
 The default logo is `assets\logo.png` (drawn in `assets\logo.svg`), built into the plugin. Logos become texture pools
 in the game's own format, made by the plugin itself.
