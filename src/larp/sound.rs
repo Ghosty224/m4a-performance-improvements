@@ -274,7 +274,8 @@ fn set_sides(sound: u64) -> bool {
     };
     children.iter().enumerate().all(|(side, child)| {
         let voice = sounds + u64::from(*child) * SOUND_SIZE;
-        *child != NO_SOUND && read::<u64>(voice + SOUND_RECORD).and_then(read) == Some(VOICE_KIND) && write(voice + VOICE_SIDE, 1u8 << side)
+        *child != NO_SOUND && read::<u64>(voice + SOUND_RECORD).and_then(read) == Some(VOICE_KIND)
+            && (read::<u8>(voice + VOICE_SIDE) == Some(1u8 << side) || write(voice + VOICE_SIDE, 1u8 << side))
     })
 }
 
