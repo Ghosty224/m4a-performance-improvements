@@ -24,7 +24,7 @@
   different from inside and outside the car.
 - Every station is live, like the game's: it keeps playing on real time whether anyone is tuned in or not. What plays
   is worked out from the clock, so only the stations someone hears are decoded.
-- FLAC and MP3, any number of folders per station, scanned recursively, shuffled without repeats until every song has
+- FLAC, M4A and MP3, any number of folders per station, scanned recursively, shuffled without repeats until every song has
   played.
 - A menu in the game to make and change stations.
 
@@ -62,7 +62,7 @@ volume = 0
 next = PageDown
 back = PageUp
 menu = Home
-share = yes
+share = no
 folder = F:\Music
 
 [Night Drive]
