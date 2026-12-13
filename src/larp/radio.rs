@@ -202,7 +202,8 @@ pub fn station_of(hash: u32) -> Option<u64> {
 
 fn refresh(station: u64, hash: u32) -> Option<u64> {
     let track = track_record(hash)?;
-    let has_deck = write_all(station + block::TRACK, &track) && (read::<u32>(station + STATION_DECK_COUNT)? > 0 || add_deck(station));
+    let kept = read::<u32>(station + STATION_DECK_COUNT)? > 0 && read(station + block::DECK + DECK_TITLES) == Some(station + block::TITLES);
+    let has_deck = write_all(station + block::TRACK, &track) && (kept || add_deck(station));
     (has_deck && sound::take_over(station)).then_some(station)
 }
 
