@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/for-GTA_VI-ff5d73?style=for-the-badge&labelColor=4a1a6b" alt="For GTA VI">
   <img src="https://img.shields.io/badge/ViceHook-0.3.2%2B-ffd23f?style=for-the-badge&labelColor=4a1a6b" alt="ViceHook 0.3.2 or later">
-  <img src="https://img.shields.io/badge/FLAC_%7C_MP3-2fe6d0?style=for-the-badge" alt="FLAC and MP3">
+  <img src="https://img.shields.io/badge/FLAC_%7C_M4A_%7C_MP3-2fe6d0?style=for-the-badge" alt="FLAC, M4A and MP3">
   <img src="https://img.shields.io/badge/license-AGPL--3.0-fff4e0?style=for-the-badge&labelColor=4a1a6b" alt="AGPL-3.0">
 </p>
 
@@ -25,7 +25,10 @@
 - Every station is live, like the game's: it keeps playing on real time whether anyone is tuned in or not. What plays
   is worked out from the clock, so only the stations someone hears are decoded.
 - FLAC, M4A and MP3, any number of folders per station, scanned recursively, shuffled without repeats until every song has
-  played.
+  played. M4A supports AAC-LC and Apple Lossless (ALAC); DRM-protected files are not supported.
+- Station updates and audio buffer copying are optimised to reduce CPU overhead without changing the native audio
+  buffer or sound quality.
+- Song titles and artists are shown on the radio wheel without an extra Now Playing notification.
 - A menu in the game to make and change stations.
 
 ## Install
@@ -141,6 +144,10 @@ them. All of ViceRadio's stations share one of the game's 205 station timers, an
 not in the game's pools. A track uses the kind of sound the game has for the audio of its televisions and films, which
 plays from a buffer of half a second. Every frame the game updates the track, and ViceRadio tops that buffer up from
 the station's audio, decoded about 8 seconds ahead. The game does the rest: mixing, volume, effects and position.
+
+Station and song information is refreshed every 100 ms, or immediately on a keyboard press, while input handling
+and menu drawing remain frame-driven. PCM samples are copied in contiguous slices, including when the audio ring
+buffer wraps, and stereo-channel settings are written only when they change. The native audio buffer is unchanged.
 
 ### After a game update
 
