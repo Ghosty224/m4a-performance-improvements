@@ -107,7 +107,8 @@ impl Radio {
         (self.listings, self.volume, self.settled) = (listings, volume, false);
     }
 
-    pub fn settled(&self) -> bool {
+    pub fn settled(&mut self) -> bool {
+        self.settled &= !sound::take_dropped();
         self.settled
     }
 

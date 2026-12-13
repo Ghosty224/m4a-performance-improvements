@@ -1,5 +1,5 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::memory::{function, game, image, peek, read, read_all, write, write_all};
 use super::{Signature, block, radio, text};
@@ -124,6 +124,11 @@ pub const KNOWN: [Signature; 13] = [
 
 static SOURCE: OnceLock<Source> = OnceLock::new();
 static STREAMS: AtomicU32 = AtomicU32::new(0);
+static DROPPED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_dropped() -> bool {
+    DROPPED.swap(false, Ordering::SeqCst)
+}
 
 pub fn set_source(source: Source) {
     SOURCE.get_or_init(|| source);
@@ -179,7 +184,8 @@ extern "system" fn update(deck: u64) -> i32 {
 
 extern "system" fn clear(deck: u64) -> i32 {
     super::called_by_game(|| {
-        vicehook::log("the game dropped the track of a station: it stays silent until the next reload");
+        vicehook::log("the game dropped the track of a station: it gets a new one");
+        DROPPED.store(true, Ordering::SeqCst);
         write(deck + radio::DECK_TITLES, 0u64);
         let original: DeckCall = function(peek(image(DECK_VTABLE) + DECK_CLEAR as u64 * 8));
         original(deck)
