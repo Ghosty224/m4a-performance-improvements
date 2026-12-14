@@ -5,6 +5,7 @@ mod folder;
 mod keys;
 mod larp;
 mod library;
+mod loudness;
 mod logo;
 mod menu;
 mod picker;
@@ -99,7 +100,7 @@ extern "C" fn run() {
     let mut menu = Menu::default();
     let mut shown = Shown::default();
     let mut last_shown: Option<Instant> = None;
-    vicehook::log("ViceRadio M4A performance V2: station refresh 100 ms, bulk PCM copy, song toast disabled");
+    vicehook::log("ViceRadio M4A performance V3: station refresh 100 ms, bulk PCM copy, song toast disabled, loudness normalization");
     while !SHUTDOWN.load(Ordering::SeqCst) {
         vicehook::wait(0);
         keyboard.update();

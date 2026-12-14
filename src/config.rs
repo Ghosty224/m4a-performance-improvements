@@ -5,6 +5,9 @@ use crate::keys;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub volume: f32,
+    pub normalize_loudness: bool,
+    pub target_lufs: f32,
+    pub max_gain_db: f32,
     pub next: u32,
     pub back: u32,
     pub menu: u32,
@@ -33,7 +36,7 @@ const COMMENTS: [char; 2] = ['#', ';'];
 
 impl Default for Config {
     fn default() -> Config {
-        Config { volume: 0.0, next: keys::PAGE_DOWN, back: keys::PAGE_UP, menu: keys::HOME, share: true, stations: Vec::new() }
+        Config { volume: 0.0, normalize_loudness: true, target_lufs: -14.0, max_gain_db: 6.0, next: keys::PAGE_DOWN, back: keys::PAGE_UP, menu: keys::HOME, share: true, stations: Vec::new() }
     }
 }
 
@@ -60,6 +63,9 @@ impl Config {
             "folder" if !value.is_empty() => self.station(station).folders.push(PathBuf::from(value)),
             "logo" if !value.is_empty() => self.station(station).logo = Some(PathBuf::from(value)),
             "volume" => self.volume = volume(value)?,
+            "normalize_loudness" => self.normalize_loudness = yes_or_no(value)?,
+            "target_lufs" => self.target_lufs = value.parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(-24.0, -8.0),
+            "max_gain_db" => self.max_gain_db = value.parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(0.0, 12.0),
             "next" => self.next = keys::code(value)?,
             "back" => self.back = keys::code(value)?,
             "menu" => self.menu = keys::code(value)?,
@@ -333,5 +339,19 @@ mod tests {
         file.rename(MY_RADIO, "Mine");
         assert_eq!(file.config().0.stations, [entry("Mine", Some("F:\\me.png"), &["F:\\Music"])]);
         assert_eq!(clean_name("  a[b]\n c "), "ab c");
+    }
+}
+
+#[cfg(test)]
+mod loudness_config_tests {
+    use super::*;
+    #[test]
+    fn reads_and_clamps_loudness_settings() {
+        let (c, errors) = File::new("normalize_loudness = no\ntarget_lufs = -18\nmax_gain_db = 99").config();
+        assert!(errors.is_empty());
+        assert!(!c.normalize_loudness);
+        assert_eq!(c.target_lufs, -18.0);
+        assert_eq!(c.max_gain_db, 12.0);
+        assert_eq!(Config::default().target_lufs, -14.0);
     }
 }

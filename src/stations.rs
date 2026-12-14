@@ -53,15 +53,22 @@ pub fn run(jobs: &Receiver<Job>, stop: &AtomicBool) {
         let _ = std::fs::create_dir_all(folder);
     }
     let mut library = Library::load(&folder::data().join(SONGS));
+    let mut loudness = crate::loudness::Analyzer::new();
     let mut memory = Memory::load(&folder::data().join(MEMORY));
     while !stop.load(Ordering::SeqCst) {
         let job = match jobs.recv_timeout(STOP_CHECK) {
             Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                loudness.step(&|| stop.load(Ordering::SeqCst) || WAITING.load(Ordering::SeqCst) != 0);
+                continue;
+            },
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match job {
-            Job::Load => load(&mut library, &memory, stop),
+            Job::Load => {
+                load(&mut library, &memory, stop);
+                if !stop.load(Ordering::SeqCst) { loudness.refresh(); }
+            },
             Job::Save => memory.save(),
             Job::Count(path) => count(path, stop),
             Job::Logo(key) => {

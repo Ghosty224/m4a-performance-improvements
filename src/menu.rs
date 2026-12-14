@@ -91,6 +91,9 @@ enum Action {
     RemoveStation,
     AddStation,
     Volume,
+    Normalize,
+    TargetLufs,
+    MaxGain,
     Share,
     Key(&'static str),
 }
@@ -203,6 +206,10 @@ impl Menu {
             keys::DOWN => self.step(1),
             keys::LEFT if action == Some(Action::Volume) => change_volume(config, -VOLUME_STEP),
             keys::RIGHT if action == Some(Action::Volume) => change_volume(config, VOLUME_STEP),
+            keys::LEFT if action == Some(Action::TargetLufs) => change_target(config, -1.0),
+            keys::RIGHT if action == Some(Action::TargetLufs) => change_target(config, 1.0),
+            keys::LEFT if action == Some(Action::MaxGain) => change_max_gain(config, -1.0),
+            keys::RIGHT if action == Some(Action::MaxGain) => change_max_gain(config, 1.0),
             keys::RIGHT => self.in_details = !self.view.rows.is_empty(),
             keys::LEFT => self.in_details = false,
             keys::ESCAPE if self.in_details => self.in_details = false,
@@ -320,7 +327,8 @@ impl Menu {
             }
             Action::AddStation if config.stations.len() >= stations::MAX => self.tell(&format!("The radio holds {} stations at most", stations::MAX)),
             Action::AddStation => self.page = Page::Name { of: None, text: String::new() },
-            Action::Volume => {}
+            Action::Volume | Action::TargetLufs | Action::MaxGain => {}
+            Action::Normalize => stations::set("normalize_loudness", if config.normalize_loudness { "no" } else { "yes" }),
             Action::Share => stations::set("share", if config.share { "no" } else { "yes" }),
             Action::Key(setting) => self.page = Page::Key(setting),
         }
@@ -435,7 +443,7 @@ impl Menu {
     fn draw_footer(&mut self, canvas: &Canvas, [x, y, w, h]: [f32; 4]) {
         canvas.rect([x, y, w, h], FOOTER);
         let middle = y + h / 2.0;
-        let on_volume = self.view.rows.get(self.row).is_some_and(|row| row.action == Action::Volume);
+        let on_volume = self.view.rows.get(self.row).is_some_and(|row| matches!(row.action, Action::Volume | Action::TargetLufs | Action::MaxGain));
         let hints: &[(&str, &str)] = match &self.page {
             Page::Details if !self.in_details => &[("Up Down", "Choose"), ("Enter", "Open"), ("Esc", "Close")],
             Page::Details if on_volume => &[("Left Right", "Change"), ("Esc", "Back to the list")],
@@ -481,7 +489,7 @@ fn items(config: &Config) -> Vec<Item> {
         Item { title: station.name(), kind: ItemKind::Friend(station), detail, logo, songs }
     });
     let plain = |kind, title: &str, about: &str| Item { kind, title: title.into(), detail: String::new(), logo: None, songs: about.into() };
-    let add = plain(ItemKind::Add, "Add a station", "Give it a name, then pick a folder of mp3 or flac files");
+    let add = plain(ItemKind::Add, "Add a station", "Give it a name, then pick a folder of MP3, M4A or FLAC files");
     own.chain(friends).chain([add, plain(ItemKind::Settings, "Settings", "For every station")]).collect()
 }
 
@@ -514,6 +522,9 @@ fn rows(kind: &ItemKind, config: &Config) -> Vec<Row> {
         ItemKind::Add => Vec::new(),
         ItemKind::Settings => vec![
             row(Action::Volume, "Volume", &format!("{:+} dB", config.volume)),
+            row(Action::Normalize, "Normalize song loudness", if config.normalize_loudness { "Yes" } else { "No" }),
+            row(Action::TargetLufs, "Target loudness", &format!("{} LUFS", config.target_lufs)),
+            row(Action::MaxGain, "Maximum song boost", &format!("+{} dB", config.max_gain_db)),
             row(Action::Share, "Share my stations in co-op", if config.share { "Yes" } else { "No" }),
             key("next", "Next song", config.next),
             key("back", "Previous song", config.back),
@@ -525,10 +536,16 @@ fn rows(kind: &ItemKind, config: &Config) -> Vec<Row> {
 fn describe(station: &Station) -> (String, Option<u64>, String) {
     let mut state = station.state();
     let song = state.playing(now()).and_then(|slot| state.songs.get(slot.song).map(song_name));
-    let detail = song.unwrap_or_else(|| if stations::busy() { "Reading the songs".into() } else { "No mp3 or flac files found".into() });
+    let detail = song.unwrap_or_else(|| if stations::busy() { "Reading the songs".into() } else { "No MP3, M4A or FLAC files found".into() });
     (detail, state.logo, format!("{}, {}", count_songs(state.songs.len()), hours(state.length())))
 }
 
+fn change_target(config: &Config, by: f32) {
+    stations::set("target_lufs", &(config.target_lufs + by).clamp(-24.0, -8.0).to_string());
+}
+fn change_max_gain(config: &Config, by: f32) {
+    stations::set("max_gain_db", &(config.max_gain_db + by).clamp(0.0, 12.0).to_string());
+}
 fn change_volume(config: &Config, by: f32) {
     stations::set("volume", &(config.volume + by).clamp(config::VOLUME_MIN, config::VOLUME_MAX).to_string());
 }

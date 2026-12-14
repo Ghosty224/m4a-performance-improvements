@@ -14,6 +14,7 @@ struct Open {
     first: u64,
     at: u64,
     decoder: Decoder,
+    gain: f32,
 }
 
 const BUSY: Duration = Duration::from_millis(10);
@@ -72,7 +73,8 @@ fn next_samples(station: &Station, open: &mut HashMap<u32, Open>, at: u64, slot:
     if !open.get(&station.hash).is_some_and(follows) {
         let path = station.state().songs.get(slot.song)?.path.clone();
         let decoder = Decoder::open(&path, at - slot.first)?;
-        open.insert(station.hash, Open { song: slot.song, first: slot.first, at, decoder });
+        let gain = crate::loudness::gain(&path);
+        open.insert(station.hash, Open { song: slot.song, first: slot.first, at, decoder, gain });
     }
     let open = open.get_mut(&station.hash)?;
     loop {
@@ -81,6 +83,7 @@ fn next_samples(station: &Station, open: &mut HashMap<u32, Open>, at: u64, slot:
         open.at += (samples.len() / CHANNELS) as u64;
         if open.at > at {
             samples.drain(..(at - from) as usize * CHANNELS);
+            crate::loudness::apply(&mut samples, open.gain);
             return Some(samples);
         }
     }
