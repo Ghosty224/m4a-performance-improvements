@@ -29,6 +29,8 @@
 - Station updates and audio buffer copying are optimised to reduce CPU overhead without changing the native audio
   buffer or sound quality.
 - Song titles and artists are shown on the radio wheel without an extra Now Playing notification.
+- Optional per-song loudness normalisation with integrated LUFS measurements and true-peak protection.
+  Measurements are cached locally; music files are not modified.
 - A menu in the game to make and change stations.
 
 ## Install
@@ -52,9 +54,10 @@ On the right is the chosen station: its logo, the song playing, and what can be 
 - For each station: Tune in (in a car), Skip this song, its name, its logo (any PNG, JPEG, BMP or ICO, cut to a square), its
   folders (`Enter` twice on one removes it) and Add a folder. Remove this station asks once more and never touches the
   music files.
-- Settings: the volume, sharing in co-op, and the keys.
+- Settings: the volume, song loudness normalisation, target loudness, maximum song boost, sharing in co-op, and the keys.
 
-Every change is saved at once in `viceradio.ini` and applies without reloading the plugins.
+Every change is saved at once in `viceradio.ini`. Loudness gain is calculated when a song decoder opens, so a
+change in loudness settings may not affect the current song until the next decoder opening.
 
 ## viceradio.ini
 
@@ -62,6 +65,9 @@ Next to the plugin. The menu writes it and keeps your comments; it can also be w
 
 ```ini
 volume = 0
+normalize_loudness = yes
+target_lufs = -14
+max_gain_db = 6
 next = PageDown
 back = PageUp
 menu = Home
@@ -78,6 +84,9 @@ folder = F:\Wave
   station has any (then it plays your Windows Music folder).
 - `[Name]`: a station, with its repeatable `folder` and an optional `logo`. Without a logo it has ViceRadio's.
 - `volume`: in decibels, from -40 to 10, on top of the game's own music volume. 0 is the level of the game's stations.
+- `normalize_loudness`: `yes` (default) or `no`, whether to balance the loudness of local songs.
+- `target_lufs`: target integrated loudness, from -24 to -8 LUFS (default -14).
+- `max_gain_db`: maximum amplification of quieter songs, from 0 to 12 dB (default 6). Set to 0 to allow attenuation only.
 - `next`, `back`: skip keys, working on your own station you are tuned to. `back` restarts the song when more than 5
   seconds in, else goes to the previous song. A skip moves that station for everyone hearing it.
 - `menu`: the key that opens the menu.
@@ -86,6 +95,30 @@ folder = F:\Wave
 
 The plugin also keeps a `viceradio` folder next to it: the songs already read, where each station is after skips, and
 the logos made from your pictures.
+
+### Song loudness
+
+The library worker measures local tracks during idle intervals using EBU R128 integrated loudness and true peak.
+Analysis is throttled to reduce CPU contention; the initial scan can still take time and use CPU. Until a song
+has a valid measurement, it plays at its original level. A fixed gain is applied on the decoding thread,
+preserving the song's dynamics. Measured true peak limits the gain to -1 dBTP before the game's mixer;
+some quiet tracks may therefore remain below the target. Remote co-op audio is not normalised again.
+
+The measurements are stored in `viceradio/loudness-v1.tsv`. The file contains original loudness and peak
+measurements, not the adjusted playback levels. New or changed files are analysed on subsequent library loads.
+Changing the target or maximum boost does not require clearing this cache. The cache contains local file paths
+and should not be committed to Git. See `ViceHook.log` for measurements and applied gain.
+
+For a quieter music library with no amplification, try these optional settings before the first station header:
+
+```ini
+volume = 0
+normalize_loudness = yes
+target_lufs = -16
+max_gain_db = 0
+```
+
+The loudness targets are configurable starting points, not a measured Rockstar radio loudness standard.
 
 ### When something is wrong
 
@@ -122,10 +155,11 @@ in the game's own format, made by the plugin itself.
 | File | Job |
 | --- | --- |
 | `src/lib.rs` | loading, unloading and the loop that runs every frame |
-| `src/stations.rs` | the list of stations, the thread that reads the songs, the saved state |
+| `src/stations.rs` | the list of stations, the library worker and loudness analysis scheduling, the saved state |
 | `src/station.rs` | one station: its timetable and its audio, decoded here or fed by another plugin |
 | `src/timetable.rs` | what plays when, from the clock, the shuffle and the song lengths, and skips |
-| `src/player.rs` | the thread that decodes the stations being heard |
+| `src/player.rs` | the thread that decodes the stations being heard and applies per-song gain |
+| `src/loudness.rs` | background loudness analysis, measurement cache, peak-limited gain |
 | `src/library.rs` | finding, reading and decoding the songs |
 | `src/config.rs` | reading and editing `viceradio.ini` |
 | `src/logo.rs` | pictures to square logos and to the game's texture pools |
