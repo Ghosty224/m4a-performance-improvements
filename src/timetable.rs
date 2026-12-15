@@ -1,4 +1,7 @@
 use std::sync::OnceLock;
+#[path = "advert_schedule.rs"]
+mod advert_schedule;
+pub use advert_schedule::AdvertPlan;
 use std::time::{Instant, SystemTime};
 
 pub struct Timetable {
@@ -7,6 +10,7 @@ pub struct Timetable {
     total: u64,
     seed: u64,
     cycle: Option<(u64, Vec<u32>)>,
+    adverts: Option<AdvertPlan>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -45,8 +49,13 @@ pub fn now() -> u64 {
 
 impl Timetable {
     pub fn new(lengths: Vec<u64>, seed: u64, clock: Clock) -> Timetable {
-        let total = lengths.iter().sum();
-        Timetable { clock, lengths, total, seed, cycle: None }
+        Self::with_adverts(lengths, seed, clock, None)
+    }
+    pub fn with_adverts(lengths: Vec<u64>, seed: u64, clock: Clock, adverts: Option<AdvertPlan>) -> Timetable {
+        let special = adverts.and_then(|plan| plan.total(&lengths));
+        let total = special.unwrap_or_else(|| lengths.iter().sum());
+        let adverts = adverts.filter(|_| special.is_some());
+        Timetable { clock, lengths, total, seed, cycle: None, adverts }
     }
 
     pub fn total(&self) -> u64 {
@@ -93,7 +102,8 @@ impl Timetable {
         let cycle = time.checked_div(self.total)?;
         let mut offset = time % self.total;
         if self.cycle.as_ref().is_none_or(|(known, _)| *known != cycle) {
-            self.cycle = Some((cycle, order(self.lengths.len(), self.seed, cycle)));
+            let scheduled = self.adverts.and_then(|plan| plan.order(self.lengths.len(), self.seed, cycle, order));
+            self.cycle = Some((cycle, scheduled.unwrap_or_else(|| order(self.lengths.len(), self.seed, cycle))));
         }
         let (_, order) = self.cycle.as_ref()?;
         for song in order {
@@ -203,6 +213,18 @@ mod tests {
         assert_eq!(timetable.at(late + RATE).map(|slot| (slot.song, slot.first)), Some((previous, late + RATE)));
     }
 
+    #[test]
+    fn adverts_follow_music_on_live_clock() {
+        let plan = AdvertPlan { music: 6, every: 3, per_break: 2 };
+        let mut timetable = Timetable::with_adverts(vec![10; 10], 42, Clock::default(), Some(plan));
+        let seq = songs(&mut timetable, 0, 10);
+        assert_eq!(seq.iter().map(|&i| i >= 6).collect::<Vec<_>>(), [false,false,false,true,true,false,false,false,true,true]);
+        assert_eq!(timetable.total(), 100);
+        assert_eq!(timetable.at(100).unwrap().first, 100);
+        let next = timetable.at(40).unwrap().song;
+        timetable.skip(30, 1);
+        assert_eq!(timetable.at(30).unwrap().song, next);
+    }
     #[test]
     fn nothing_plays_without_songs() {
         let mut timetable = Timetable::new(Vec::new(), 1, Clock::default());

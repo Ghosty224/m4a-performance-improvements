@@ -48,6 +48,7 @@ enum Page {
 enum Target {
     NewStation(String),
     Folder(String),
+    AdvertFolder(String),
     Logo(String),
 }
 
@@ -88,6 +89,11 @@ enum Action {
     Logo,
     RemoveFolder(PathBuf),
     AddFolder,
+    Adverts,
+    AdvertEvery,
+    AdvertsPerBreak,
+    AddAdvertFolder,
+    RemoveAdvertFolder(PathBuf),
     RemoveStation,
     AddStation,
     Volume,
@@ -210,6 +216,12 @@ impl Menu {
             keys::RIGHT if action == Some(Action::TargetLufs) => change_target(config, 1.0),
             keys::LEFT if action == Some(Action::MaxGain) => change_max_gain(config, -1.0),
             keys::RIGHT if action == Some(Action::MaxGain) => change_max_gain(config, 1.0),
+            keys::LEFT if matches!(action, Some(Action::AdvertEvery | Action::AdvertsPerBreak)) => {
+                if let Some(action) = action { self.change_adverts(action, -1); }
+            }
+            keys::RIGHT if matches!(action, Some(Action::AdvertEvery | Action::AdvertsPerBreak)) => {
+                if let Some(action) = action { self.change_adverts(action, 1); }
+            }
             keys::RIGHT => self.in_details = !self.view.rows.is_empty(),
             keys::LEFT => self.in_details = false,
             keys::ESCAPE if self.in_details => self.in_details = false,
@@ -223,6 +235,20 @@ impl Menu {
         }
     }
 
+    fn change_adverts(&mut self, action: Action, by: isize) {
+        let Some(ItemKind::Mine(name, _)) = self.kind().cloned() else { return; };
+        let config = stations::config();
+        let Some(entry) = config.stations.iter().find(|entry| entry.name == name) else { return; };
+        let (key, current, max) = match action {
+            Action::AdvertEvery => ("advert_every_songs", entry.advert_every_songs, 20),
+            Action::AdvertsPerBreak => ("adverts_per_break", entry.adverts_per_break, 4),
+            _ => return,
+        };
+        let next = current.saturating_add_signed(by).clamp(1, max);
+        if next != current {
+            stations::edit(|file| file.set_station_advert(&name, key, &next.to_string()));
+        }
+    }
     fn press_in_name(&mut self, key: u32, of: Option<String>, mut text: String, config: &Config) {
         match key {
             keys::ESCAPE => return,
@@ -295,6 +321,21 @@ impl Menu {
                 }
                 stations::add_folder(&station, picked);
             }
+            Target::AdvertFolder(station) => {
+                if picked.as_os_str().is_empty() { return; }
+                let config = stations::config();
+                if let Some(entry) = config.stations.iter().find(|entry| entry.name == station) {
+                    if entry.advert_folders.iter().any(|folder| folder == picked) {
+                        self.tell("This advert folder is already in the station");
+                        return;
+                    }
+                    if entry.folders.iter().any(|folder| folder.starts_with(picked)) {
+                        self.tell("Choose an advert folder separate from your music");
+                        return;
+                    }
+                    stations::edit(|file| file.add_advert_folder(&station, picked));
+                }
+            }
             Target::Logo(station) => stations::edit(|file| file.set_logo(&station, Some(picked).filter(|path| !path.as_os_str().is_empty()))),
         }
     }
@@ -318,7 +359,16 @@ impl Menu {
             Action::Rename => self.page = Page::Name { text: name.clone(), of: Some(name) },
             Action::Logo => self.pick(Kind::Image, Target::Logo(name)),
             Action::AddFolder => self.pick(Kind::Folder, Target::Folder(name)),
-            Action::RemoveFolder(_) | Action::RemoveStation if !confirmed => self.confirming = true,
+            Action::Adverts => {
+                let config = stations::config();
+                if let Some(entry) = config.stations.iter().find(|entry| entry.name == name) {
+                    stations::edit(|file| file.set_station_advert(&name, "adverts", if entry.adverts { "no" } else { "yes" }));
+                }
+            }
+            Action::AdvertEvery | Action::AdvertsPerBreak => self.change_adverts(action, 1),
+            Action::AddAdvertFolder => self.pick(Kind::Folder, Target::AdvertFolder(name)),
+            Action::RemoveFolder(_) | Action::RemoveAdvertFolder(_) | Action::RemoveStation if !confirmed => self.confirming = true,
+            Action::RemoveAdvertFolder(folder) => stations::edit(|file| file.remove_advert_folder(&name, &folder)),
             Action::RemoveFolder(folder) => stations::edit(|file| file.remove_folder(&name, &folder)),
             Action::RemoveStation => {
                 stations::edit(|file| file.remove_station(&name));
@@ -443,7 +493,7 @@ impl Menu {
     fn draw_footer(&mut self, canvas: &Canvas, [x, y, w, h]: [f32; 4]) {
         canvas.rect([x, y, w, h], FOOTER);
         let middle = y + h / 2.0;
-        let on_volume = self.view.rows.get(self.row).is_some_and(|row| matches!(row.action, Action::Volume | Action::TargetLufs | Action::MaxGain));
+        let on_volume = self.view.rows.get(self.row).is_some_and(|row| matches!(row.action, Action::Volume | Action::TargetLufs | Action::MaxGain | Action::AdvertEvery | Action::AdvertsPerBreak));
         let hints: &[(&str, &str)] = match &self.page {
             Page::Details if !self.in_details => &[("Up Down", "Choose"), ("Enter", "Open"), ("Esc", "Close")],
             Page::Details if on_volume => &[("Left Right", "Change"), ("Esc", "Back to the list")],
@@ -513,6 +563,13 @@ fn rows(kind: &ItemKind, config: &Config) -> Vec<Row> {
                 row(Action::RemoveFolder(folder.clone()), &folder.display().to_string(), &count_songs(count))
             }));
             rows.push(row(Action::AddFolder, "Add a folder", ""));
+            rows.push(row(Action::Adverts, "Commercial breaks", if !entry.adverts { "Off" } else if entry.advert_folders.is_empty() { "On - choose a folder" } else { "On" }));
+            rows.push(row(Action::AdvertEvery, "Break every", &format!("{} songs", entry.advert_every_songs)));
+            rows.push(row(Action::AdvertsPerBreak, "Adverts per break", &entry.adverts_per_break.to_string()));
+            rows.extend(entry.advert_folders.iter().map(|folder| {
+                row(Action::RemoveAdvertFolder(folder.clone()), "Advert folder", &folder.display().to_string())
+            }));
+            rows.push(row(Action::AddAdvertFolder, "Add an advert folder", "Browse"));
             if config.stations.len() > 1 {
                 rows.push(row(Action::RemoveStation, "Remove this station", ""));
             }
@@ -553,6 +610,7 @@ fn change_volume(config: &Config, by: f32) {
 fn draw_picker(canvas: &Canvas, images: &mut HashMap<PathBuf, Option<i32>>, [x, y, w, h]: [f32; 4], target: &Target, picker: &Picker) {
     let (title, below) = match target {
         Target::NewStation(name) | Target::Folder(name) => (format!("Folder for {name}"), 0.0),
+        Target::AdvertFolder(name) => (format!("Advert folder for {name}"), 0.0),
         Target::Logo(name) => (format!("Logo for {name}"), LOGO + PAD),
     };
     let place = picker.folder().map_or_else(|| "This PC".to_string(), |folder| folder.display().to_string());

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::library::Song;
 use crate::player;
-use crate::timetable::{Clock, RATE, Slot, Timetable, now};
+use crate::timetable::{AdvertPlan, Clock, RATE, Slot, Timetable, now};
 
 pub struct Station {
     pub hash: u32,
@@ -19,6 +19,7 @@ pub struct State {
     pub songs: Arc<Vec<Song>>,
     pub pack: Arc<Vec<u8>>,
     pub seed: u64,
+    pub advert_plan: Option<AdvertPlan>,
     pub audio: Audio,
     timetable: Timetable,
     slot: Option<Slot>,
@@ -51,6 +52,7 @@ impl Station {
             songs: Arc::default(),
             pack: Arc::default(),
             seed: 0,
+            advert_plan: None,
             audio: Audio::default(),
             timetable: Timetable::new(Vec::new(), 0, Clock::default()),
             slot: None,
@@ -99,7 +101,11 @@ impl Station {
 
 impl State {
     pub fn set_songs(&mut self, songs: Vec<Song>, seed: u64, clock: Clock) {
-        self.timetable = Timetable::new(songs.iter().map(|song| song.length).collect(), seed, clock);
+        self.set_programme(songs, seed, clock, None);
+    }
+    pub fn set_programme(&mut self, songs: Vec<Song>, seed: u64, clock: Clock, adverts: Option<AdvertPlan>) {
+        self.advert_plan = adverts;
+        self.timetable = Timetable::with_adverts(songs.iter().map(|song| song.length).collect(), seed, clock, adverts);
         self.songs = Arc::new(songs);
         self.seed = seed;
         self.follow_clock(now());

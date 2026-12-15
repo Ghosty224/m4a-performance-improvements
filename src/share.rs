@@ -47,6 +47,7 @@ pub fn part(key: u64) -> Option<Vec<u8>> {
     }
     for station in stations::mine() {
         let state = station.state();
+        if state.advert_plan.is_some() { continue; }
         if state.logo == Some(key) {
             return std::fs::read(logo::image_file(&folder::logos(), key)).ok();
         }
@@ -154,7 +155,8 @@ fn friend() -> MutexGuard<'static, Option<Friend>> {
 
 fn describe(station: &Station) -> Option<Shared> {
     let state = station.state();
-    if state.songs.is_empty() {
+    // Old co-op peers cannot interpret the commercial-break timetable.
+    if state.songs.is_empty() || state.advert_plan.is_some() {
         return None;
     }
     Some(Shared { hash: station.hash, name: state.name.clone(), logo: state.logo?, songs: logo::hash(&state.pack), seed: state.seed, clock: state.clock() })

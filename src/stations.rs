@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use crate::config::{self, Config, Entry, File, MY_RADIO};
 use crate::library::Library;
 use crate::station::Station;
-use crate::timetable::{Clock, RATE, now};
+use crate::timetable::{AdvertPlan, Clock, RATE, now};
 use crate::{folder, larp, library, logo, share, vicehook};
 
 pub enum Job {
@@ -34,6 +34,7 @@ const STOP_CHECK: Duration = Duration::from_millis(200);
 static MINE: RwLock<Vec<Arc<Station>>> = RwLock::new(Vec::new());
 static FRIENDS: RwLock<Vec<Arc<Station>>> = RwLock::new(Vec::new());
 static CONFIG_NOW: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+static CONFIG_WRITE: Mutex<()> = Mutex::new(());
 static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
 static CHANGES: AtomicU32 = AtomicU32::new(1);
 static SHARED_CHANGES: AtomicU32 = AtomicU32::new(1);
@@ -52,6 +53,9 @@ pub fn run(jobs: &Receiver<Job>, stop: &AtomicBool) {
     for folder in [folder::data(), folder::logos()] {
         let _ = std::fs::create_dir_all(folder);
     }
+    // Run migration once on the library worker before processing the first load.
+    // An existing file is not rewritten if all station keys are already present.
+    save_config(|file| write_default(file), false);
     let mut library = Library::load(&folder::data().join(SONGS));
     let mut loudness = crate::loudness::Analyzer::new();
     let mut memory = Memory::load(&folder::data().join(MEMORY));
@@ -107,14 +111,32 @@ pub fn set(name: &str, value: &str) {
 }
 
 fn write_config(change: impl FnOnce(&mut File)) -> bool {
+    save_config(change, true)
+}
+fn save_config(change: impl FnOnce(&mut File), notify: bool) -> bool {
+    let _guard = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let path = folder::plugin().join(CONFIG);
-    let mut file = File::new(&std::fs::read_to_string(&path).unwrap_or_default());
+    let original = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            vicehook::log(&format!("cannot read {}: {error}", path.display()));
+            if notify { vicehook::notify(&format!("ViceRadio cannot read {CONFIG}")); }
+            return false;
+        }
+    };
+    let mut file = File::new(&original);
+    let before = file.text();
     change(&mut file);
-    let part = path.with_extension("part");
-    if let Err(error) = std::fs::write(&part, file.text()).and_then(|()| std::fs::rename(&part, &path)) {
-        vicehook::log(&format!("cannot write {}: {error}", path.display()));
-        vicehook::notify(&format!("ViceRadio cannot write {CONFIG}"));
-        return false;
+    file.ensure_advert_defaults();
+    let after = file.text();
+    if after != before {
+        let part = path.with_extension("part");
+        if let Err(error) = std::fs::write(&part, after).and_then(|()| std::fs::rename(&part, &path)) {
+            vicehook::log(&format!("cannot write {}: {error}", path.display()));
+            if notify { vicehook::notify(&format!("ViceRadio cannot write {CONFIG}")); }
+            return false;
+        }
     }
     keep_config(read_config().0);
     true
@@ -236,17 +258,22 @@ fn load(library: &mut Library, memory: &Memory, stop: &AtomicBool) {
         let station = station.unwrap_or_else(|| Arc::new(Station::new(larp::name_hash(&format!("{}{}", memory.player, entry.name)), true, &entry.name)));
         set_logo(&station, entry);
         if station.state().songs.is_empty() {
-            set_songs(&station, entry, library.last_songs(&entry.folders), memory);
+            let music = library.last_songs(&entry.folders);
+            let ads = if entry.adverts { library.last_songs(&entry.advert_folders) } else { Vec::new() };
+            set_songs(&station, entry, music, ads, memory);
         }
         stations.push(station);
     }
     keep(stations.clone());
     for (station, entry) in stations.iter().zip(&entries) {
         let songs = library.songs(&entry.folders, stop);
+        let ads = if entry.adverts && !songs.is_empty() && !stop.load(Ordering::SeqCst) {
+            library.songs(&entry.advert_folders, stop)
+        } else { Vec::new() };
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        set_songs(station, entry, songs, memory);
+        set_songs(station, entry, songs, ads, memory);
     }
     keep(stations);
     library.save(&folder::data().join(SONGS));
@@ -260,15 +287,36 @@ fn set_logo(station: &Station, entry: &Entry) {
     station.state().logo = logo;
 }
 
-fn set_songs(station: &Station, entry: &Entry, songs: Vec<library::Song>, memory: &Memory) {
+fn set_songs(station: &Station, entry: &Entry, mut songs: Vec<library::Song>, mut ads: Vec<library::Song>, memory: &Memory) {
+    // An advert directory should be separate from every music directory. Exclude
+    // overlapping paths from the music list so ads never play as shuffled songs.
+    let ad_paths: std::collections::HashSet<_> = ads.iter().map(|a| a.path.clone()).collect();
+    songs.retain(|s| !ad_paths.contains(&s.path) && !entry.advert_folders.iter().any(|f| s.path.starts_with(f)));
+    ads.retain(|a| a.length > 0);
+    ads.sort_by(|a, b| a.path.cmp(&b.path));
+    ads.dedup_by(|a, b| a.path == b.path);
+    // Keep the generated schedule bounded, especially for tiny music libraries.
+    ads.truncate(256);
+    let music_count = songs.len();
+    let plan = if entry.adverts && music_count != 0 && !ads.is_empty() {
+        let every = if entry.advert_every_songs == 0 { 3 } else { entry.advert_every_songs };
+        let per_break = if entry.adverts_per_break == 0 { 2 } else { entry.adverts_per_break };
+        vicehook::log(&format!("commercial breaks: {}: {} ads, about every {} songs (up to {} ads)", entry.name, ads.len(), every, per_break));
+        for ad in &mut ads { ad.artist = "Commercial break".into(); }
+        songs.extend(ads);
+        Some(AdvertPlan { music: music_count, every, per_break })
+    } else {
+        if entry.adverts { vicehook::log(&format!("commercial breaks: {}: no usable adverts or music; skipping breaks", entry.name)); }
+        None
+    };
     let mut state = station.state();
-    if *state.songs == songs {
+    if *state.songs == songs && state.advert_plan == plan {
         return;
     }
     vicehook::log(&format!("\"{}\": {} songs in {} folders", entry.name, songs.len(), entry.folders.len()));
     state.pack = Arc::new(share::pack(&songs));
     let clock = if state.songs.is_empty() { memory.clock(&entry.name) } else { state.clock() };
-    state.set_songs(songs, u64::from(station.hash), clock);
+    state.set_programme(songs, u64::from(station.hash), clock, plan);
 }
 
 fn keep(stations: Vec<Arc<Station>>) {

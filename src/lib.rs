@@ -100,7 +100,7 @@ extern "C" fn run() {
     let mut menu = Menu::default();
     let mut shown = Shown::default();
     let mut last_shown: Option<Instant> = None;
-    vicehook::log("ViceRadio M4A performance V3: station refresh 100 ms, bulk PCM copy, song toast disabled, loudness normalization");
+    vicehook::log("ViceRadio Enhanced V4.1: advert menu and automatic INI defaults; performance and loudness enabled");
     while !SHUTDOWN.load(Ordering::SeqCst) {
         vicehook::wait(0);
         keyboard.update();
