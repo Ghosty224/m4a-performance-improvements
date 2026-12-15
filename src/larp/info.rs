@@ -42,24 +42,49 @@ pub fn set(manager: u64, ours: &[u32], entries: &[(u32, u32, Option<u64>)]) -> b
     write_all(ours, &all) && write(manager + TABLE, ours) && write_all(manager + COUNT, &[size, size])
 }
 
-pub fn load_logo(key: u64, pool: &Path) -> bool {
-    if !matches(image(TEXTURE_FIND), &TEXTURE_FIND_PROLOGUE) || !matches(image(POOL_LOAD), &POOL_LOAD_PROLOGUE) {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogoLoad { Loaded, NotReady, Failed }
+
+pub fn load_logo(key: u64, pool: &Path) -> LogoLoad {
+    let texture_ok = matches(image(TEXTURE_FIND), &TEXTURE_FIND_PROLOGUE);
+    let loader_ok = matches(image(POOL_LOAD), &POOL_LOAD_PROLOGUE);
+    if !texture_ok || !loader_ok {
+        vicehook::log(&format!("VISE_COMPAT: logo load refused: texture lookup matches={texture_ok}, pool loader matches={loader_ok}"));
+        return LogoLoad::Failed;
     }
     if is_loaded(logo::texture(key)) {
-        return true;
+        return LogoLoad::Loaded;
     }
-    if read::<u32>(image(POOL_COUNT)).is_none_or(|count| count >= POOLS_MAX) {
+    let Some(count) = read::<u32>(image(POOL_COUNT)) else {
+        return LogoLoad::NotReady;
+    };
+    if count >= POOLS_MAX {
         vicehook::log("the game holds no more logos: restart the game to see the new ones");
-        return false;
+        return LogoLoad::Failed;
     }
     let path = pool.to_str().filter(|path| path.len() < POOL_PATH_MAX && pool.is_file()).and_then(|path| CString::new(path).ok());
-    let (Some(path), Some(1u64..)) = (path, read(image(POOL_DEVICE))) else {
-        return false;
+    let Some(path) = path else {
+        vicehook::log(&format!("VISE_COMPAT: logo pool path invalid: {} exists={}", pool.display(), pool.is_file()));
+        return LogoLoad::Failed;
     };
+    if !read::<u64>(image(POOL_DEVICE)).is_some_and(|device| device != 0) {
+        return LogoLoad::NotReady;
+    }
     let load: PoolLoad = game(POOL_LOAD);
     let loaded = load(path.as_ptr()) != 0;
-    loaded && is_loaded(logo::texture(key))
+    let visible = loaded && is_loaded(logo::texture(key));
+    vicehook::log(&format!("VISE_COMPAT: logo load key={key:016x} pool_accepted={loaded} texture_found={visible}"));
+    if visible { LogoLoad::Loaded } else { LogoLoad::Failed }
+}
+
+// Check only our rows; never assume ownership of another mod's stations.
+pub fn entries_match(manager: u64, entries: &[(u32, u32, Option<u64>)]) -> Option<bool> {
+    let (table, count) = table(manager)?;
+    let known = read_all::<[u32; ENTRY_WORDS]>(table, count)?;
+    Some(entries.iter().all(|(station, label, key)| {
+        let texture = key.map(logo::texture).filter(|texture| is_loaded(*texture)).unwrap_or(0);
+        known.iter().any(|row| row[0] == *station && row[1] == *label && row[2] == texture as u32 && row[3] == (texture >> 32) as u32)
+    }))
 }
 
 pub fn is_loaded(texture: u64) -> bool {

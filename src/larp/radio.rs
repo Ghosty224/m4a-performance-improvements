@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::memory::{game, image, read, read_all, write, write_all};
 use super::{Signature, block, info, sound, text};
@@ -17,6 +18,8 @@ pub struct Radio {
     volume: f32,
     settled: bool,
     tried: Vec<u64>,
+    logo_retry: Option<(u64, Instant, u8)>,
+    metadata_repairs: u8,
 }
 
 type Settings = [u32; 16];
@@ -163,10 +166,51 @@ impl Radio {
         let Some(key) = wanted else {
             return false;
         };
-        tried.push(key);
-        let loaded = info::load_logo(key, &logo::pool_name(folder, key));
-        self.settled &= !loaded;
-        loaded
+        let attempts = if let Some((pending, since, attempts)) = self.logo_retry {
+            if pending == key {
+                if since.elapsed() < Duration::from_secs(1) { return false; }
+                attempts
+            } else { 0 }
+        } else { 0 };
+        match info::load_logo(key, &logo::pool_name(folder, key)) {
+            info::LogoLoad::Loaded => {
+                self.logo_retry = None;
+                tried.push(key);
+                self.settled = false;
+                true
+            }
+            info::LogoLoad::NotReady if attempts < 10 => {
+                if attempts == 0 { vicehook::log("VISE_COMPAT: logo device not ready; retrying for up to 10 seconds"); }
+                self.logo_retry = Some((key, Instant::now(), attempts + 1));
+                false
+            }
+            status => {
+                if status == info::LogoLoad::NotReady { vicehook::log("VISE_COMPAT: logo device still unavailable after retries"); }
+                self.logo_retry = None;
+                tried.push(key);
+                false
+            }
+        }
+    }
+
+    // VISE also tracks the native metadata table. If the game rebuilds it,
+    // restore only our rows, preserving all other entries and the audio decks.
+    pub fn verify_metadata(&mut self) {
+        // Bound table allocations even if another plugin continually overwrites them.
+        if !text::chained_to_vise() || !self.settled || self.listings.is_empty() || self.metadata_repairs >= 8 { return; }
+        let Some(manager) = manager() else { return; };
+        let entries: Vec<_> = self.listings.iter().filter_map(|listing| {
+            let station = station_of(listing.hash)?;
+            Some((listing.hash, text::name_label(block::number(station)?), listing.logo))
+        }).collect();
+        if entries.is_empty() || info::entries_match(manager, &entries) != Some(false) { return; }
+        let ours: Vec<_> = entries.iter().map(|entry| entry.0).collect();
+        if info::set(manager, &ours, &entries) {
+            self.metadata_repairs += 1;
+            write(manager + CHANGED, 1u8);
+            vicehook::log("VISE_COMPAT: restored custom radio metadata after table rebuild");
+            if self.metadata_repairs == 8 { vicehook::log("VISE_COMPAT: metadata repair limit reached; restart the game if the wheel is missing entries"); }
+        }
     }
 
     pub fn leave(&self) {

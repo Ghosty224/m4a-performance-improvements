@@ -51,9 +51,69 @@ pub fn do_nothing() -> Option<u64> {
     texts().map(|texts| texts + KEEP_AT)
 }
 
+
+// VISE owns the same entry point. Its InlineHook uses a 14-byte absolute
+// indirect jump followed by two NOPs. Only chain a jump owned by vise_core.dll.
+static PREVIOUS_TEXT_CODE: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
+static CHAINED_TO_VISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEXT_HOOK_WARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> usize;
+    fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut usize) -> i32;
+}
+
+fn is_vise_jump(code: &[u8; 16]) -> bool {
+    if code[..6] != [0xff, 0x25, 0, 0, 0, 0] || code[14..] != [0x90, 0x90] {
+        return false;
+    }
+    let target = u64::from_le_bytes(code[6..14].try_into().unwrap());
+    if target == 0 { return false; }
+    let name: Vec<u16> = "vise_core.dll\0".encode_utf16().collect();
+    let mut owner = 0usize;
+    // FROM_ADDRESS | UNCHANGED_REFCOUNT: check ownership, not just jump shape.
+    unsafe {
+        let vise = GetModuleHandleW(name.as_ptr());
+        vise != 0 && GetModuleHandleExW(6, target as *const u16, &mut owner) != 0 && owner == vise
+    }
+}
+
+fn install_text_hook() -> bool {
+    let Ok(mut saved) = PREVIOUS_TEXT_CODE.lock() else { return false; };
+    if TRAMPOLINE.load(Ordering::SeqCst) != 0 { return true; }
+    let Some(code) = read_all::<u8>(image(FIND), 16).and_then(|v| <[u8; 16]>::try_from(v).ok()) else { return false; };
+    let chained = code != FIND_PROLOGUE;
+    if chained && !is_vise_jump(&code) { return false; }
+    // The existing trampoline copies the entire jump including its inline
+    // pointer, so RIP-relative +0 still resolves to VISE's detour after copying.
+    if !hook(image(FIND), &code, find as *const () as u64, &TRAMPOLINE) { return false; }
+    *saved = Some(code);
+    CHAINED_TO_VISE.store(chained, Ordering::Release);
+    if chained { vicehook::log("VISE_COMPAT: text hook chained to VISE"); }
+    true
+}
+
+fn restore_text_hook() {
+    let Ok(mut saved) = PREVIOUS_TEXT_CODE.lock() else { return; };
+    let Some(previous) = *saved else { return; };
+    let mut own = [0x90u8; 16];
+    own[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    own[6..14].copy_from_slice(&(find as *const () as u64).to_le_bytes());
+    if super::memory::matches(image(FIND), &own) {
+        if patch_code(image(FIND), &previous) { *saved = None; }
+    } else {
+        vicehook::log("VISE_COMPAT: text entry changed by another plugin; not overwriting it");
+    }
+}
+
+pub fn chained_to_vise() -> bool {
+    CHAINED_TO_VISE.load(Ordering::Acquire)
+}
+
 pub fn unhook() {
     if TRAMPOLINE.load(Ordering::SeqCst) != 0 {
-        patch_code(image(FIND), &FIND_PROLOGUE);
+        restore_text_hook();
     }
 }
 
@@ -76,8 +136,10 @@ fn show(hash: u32, text: &str) -> bool {
     if TRAMPOLINE.load(Ordering::SeqCst) != 0 {
         return true;
     }
-    if !hook(image(FIND), &FIND_PROLOGUE, find as *const () as u64, &TRAMPOLINE) {
-        vicehook::log("the text lookup does not match this game build: no station name");
+    if !install_text_hook() {
+        if !TEXT_HOOK_WARNING.swap(true, Ordering::Relaxed) {
+            vicehook::log("VISE_COMPAT: unsupported text hook/prologue; refusing to overwrite it");
+        }
         return false;
     }
     true
@@ -105,6 +167,13 @@ fn texts() -> Option<u64> {
     let texts = TEXTS.load(Ordering::SeqCst);
     if texts != 0 {
         return Some(texts);
+    }
+    let code = read_all::<u8>(image(FIND), 16).and_then(|v| <[u8; 16]>::try_from(v).ok());
+    if TRAMPOLINE.load(Ordering::SeqCst) == 0 && !code.is_some_and(|code| code == FIND_PROLOGUE || is_vise_jump(&code)) {
+        if !TEXT_HOOK_WARNING.swap(true, Ordering::Relaxed) {
+            vicehook::log("VISE_COMPAT: unsupported text hook/prologue; refusing to overwrite it");
+        }
+        return None;
     }
     let find: Find = game(FIND);
     let mut handle = NO_HANDLE;
