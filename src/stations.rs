@@ -282,7 +282,11 @@ fn load(library: &mut Library, memory: &Memory, stop: &AtomicBool) {
 fn set_logo(station: &Station, entry: &Entry) {
     let logo = logo::prepare(entry.logo.as_deref(), &folder::logos());
     if let Some(key) = logo {
-        logo::make_pool(&folder::logos(), key);
+        if logo::make_pool(&folder::logos(), key).is_none() {
+            vicehook::log(&format!("VISE_COMPAT: logo pool generation failed for {} ({key:016x})", entry.name));
+        }
+    } else {
+        vicehook::log(&format!("VISE_COMPAT: logo preparation failed for {}", entry.name));
     }
     station.state().logo = logo;
 }

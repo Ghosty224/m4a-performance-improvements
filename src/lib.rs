@@ -34,6 +34,7 @@ struct Shown {
     changes: u32,
     tuned: Option<u32>,
     settled_at: Option<Instant>,
+    metadata_checked_at: Option<Instant>,
 }
 
 const RETRY: Duration = Duration::from_secs(1);
@@ -100,7 +101,7 @@ extern "C" fn run() {
     let mut menu = Menu::default();
     let mut shown = Shown::default();
     let mut last_shown: Option<Instant> = None;
-    vicehook::log("ViceRadio Enhanced V4.1: advert menu and automatic INI defaults; performance and loudness enabled");
+    vicehook::log("ViceRadio Enhanced v2.0.3 VISE compatibility hotfix: adverts, loudness and performance enabled");
     while !SHUTDOWN.load(Ordering::SeqCst) {
         vicehook::wait(0);
         keyboard.update();
@@ -138,6 +139,11 @@ impl Shown {
         if !radio.settled() && self.settled_at.is_none_or(|at| at.elapsed() >= RETRY) {
             self.settled_at = Some(Instant::now());
             radio.settle();
+        }
+        // Check occasionally, not per frame, and never touch the audio stream.
+        if self.metadata_checked_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
+            self.metadata_checked_at = Some(Instant::now());
+            radio.verify_metadata();
         }
         let tuned = radio.tuned();
         if tuned != self.tuned {
