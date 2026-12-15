@@ -9,17 +9,20 @@
   <img src="https://img.shields.io/badge/license-AGPL--3.0-fff4e0?style=for-the-badge&labelColor=4a1a6b" alt="AGPL-3.0">
 </p>
 
-<h1 align="center">ViceRadio</h1>
+<h1 align="center">ViceRadio — Enhanced Edition V2.0.3</h1>
 
 <p align="center">
-  A ViceHook plugin for GTA VI that adds your own radio stations to the wheel and plays your music on them.
+  A ViceHook plugin for GTA VI that adds your own radio stations to the wheel, with M4A support, performance improvements, loudness normalisation and optional commercial breaks.
 </p>
+
+Enhanced edition of [Ember-ReD/ViceRadio](https://github.com/Ember-ReD/ViceRadio).
 
 ## On the air
 
 - Up to 100 stations, each with its own name, logo and folders. They are stations of their own, added beside the
   game's: none is replaced. Their names, logos, song titles and artists show on the wheel.
-- Nothing of the game's plays underneath: no track, host, ad or news of the game's.
+- No underlying game track, host, advert or news interrupts custom playback. Optional commercial breaks play audio
+  from your own advert folders using the same continuous native audio stream.
 - They are heard through the game's audio engine like any other station: the music volume applies, and they sound
   different from inside and outside the car.
 - Every station is live, like the game's: it keeps playing on real time whether anyone is tuned in or not. What plays
@@ -31,13 +34,18 @@
 - Song titles and artists are shown on the radio wheel without an extra Now Playing notification.
 - Optional per-song loudness normalisation with integrated LUFS measurements and true-peak protection.
   Measurements are cached locally; music files are not modified.
-- A menu in the game to make and change stations.
+- Optional commercial breaks, with separate advert folders, randomised selection and configurable frequency per station.
+- A menu in the game to make and change stations, including commercial break controls. Missing advert settings
+  are created automatically in `viceradio.ini`.
 
 ## Install
 
 It needs ViceHook 0.3.2 or later.
 
 Copy `viceradio.asi` from the release's zip into ViceHook's mods folder. With nothing else, a station called My Radio plays your Windows Music folder.
+
+When updating from an earlier edition, close the game and replace the ASI. Keep your existing INI, music, logos
+and cache. v.2.0.3 adds missing advert settings on startup and preserves existing settings.
 
 ## The menu
 
@@ -54,10 +62,17 @@ On the right is the chosen station: its logo, the song playing, and what can be 
 - For each station: Tune in (in a car), Skip this song, its name, its logo (any PNG, JPEG, BMP or ICO, cut to a square), its
   folders (`Enter` twice on one removes it) and Add a folder. Remove this station asks once more and never touches the
   music files.
+- Commercial breaks: toggle adverts on or off for the selected station.
+- Break every: use left/right to select 1–20 songs between breaks (approximately).
+- Adverts per break: use left/right to select 1–4 adverts per break.
+- Add an advert folder: choose a folder using the existing folder picker. Select an existing advert folder and
+  confirm twice to remove it from the station without deleting any audio files.
 - Settings: the volume, song loudness normalisation, target loudness, maximum song boost, sharing in co-op, and the keys.
 
 Every change is saved at once in `viceradio.ini`. Loudness gain is calculated when a song decoder opens, so a
-change in loudness settings may not affect the current song until the next decoder opening.
+change in loudness settings may not affect the current song until the next decoder opening. Advert changes
+refresh the station in the background. Rebuilding the timetable can change the currently playing item; allow
+the library scan to finish. No game restart is intended for menu changes.
 
 ## viceradio.ini
 
@@ -73,11 +88,19 @@ back = PageUp
 menu = Home
 share = no
 folder = F:\Music
+adverts = no
+advert_folder =
+advert_every_songs = 3
+adverts_per_break = 2
 
 [Night Drive]
 logo = F:\Pictures\night.png
 folder = F:\Synthwave
 folder = F:\Wave
+adverts = yes
+advert_folder = F:\GTA6-Adverts
+advert_every_songs = 3
+adverts_per_break = 2
 ```
 
 - `folder` lines before the first `[Name]` belong to My Radio. My Radio is there when it has folders, or when no
@@ -90,15 +113,62 @@ folder = F:\Wave
 - `next`, `back`: skip keys, working on your own station you are tuned to. `back` restarts the song when more than 5
   seconds in, else goes to the previous song. A skip moves that station for everyone hearing it.
 - `menu`: the key that opens the menu.
-- `share`: `yes` or `no`, whether your friend hears your stations in co-op.
+- `share`: `yes` or `no`, whether your friend hears your stations in co-op. Stations with an active commercial
+  break timetable are excluded from co-op sharing for now.
+- `adverts`: per-station `yes` or `no` (default `no`).
+- `advert_folder`: a repeatable per-station path to advert audio. Blank paths are ignored.
+- `advert_every_songs`: approximate number of songs between breaks, 1–20 (default 3).
+- `adverts_per_break`: up to 1–4 adverts per break (default 2).
 - Key names: F1 to F12, Home, End, Insert, Delete, Pause, PageUp, PageDown.
 
 The plugin also keeps a `viceradio` folder next to it: the songs already read, where each station is after skips, and
 the logos made from your pictures.
 
+### Commercial breaks
+
+Open the menu with `Home`, select a station and scroll below the music folders. Enable Commercial breaks,
+choose Add an advert folder and adjust the two break settings. Keyboard and controller navigation use the
+existing menu controls. Advert settings are saved automatically; editing the INI is optional.
+
+v.2.0.3 adds the following missing keys to each station on startup and when a station is saved, without replacing
+existing values or paths:
+
+```ini
+adverts = no
+advert_folder =
+advert_every_songs = 3
+adverts_per_break = 2
+```
+
+New stations start with adverts off. Removing the last advert folder restores a blank placeholder. Multiple
+advert folders can be configured for one station. Use separate music and advert folders, for example:
+
+```text
+Personal FM/
+  Music/
+    Song01.m4a
+  Adverts/
+    Advert01.flac
+    Advert02.m4a
+```
+
+Adverts support FLAC, MP3 and M4A (AAC-LC or ALAC), and use the existing decoder and loudness normalisation.
+Original GTA VI commercials can be supplied as locally extracted, supported audio files from your own game;
+the plugin does not extract game archives itself, and no Rockstar audio files are included. An optional external
+extraction tool is [AWC from RPF9 Extractor](https://github.com/Albotterin/AWC_from_RPF9_Extractor).
+
+The live timetable shuffles music and adverts separately and inserts breaks after complete songs. Break frequency
+is approximate because the schedule distributes breaks across a complete shuffled music programme. Tuning into a
+station does not reset its clock, so a break may not happen exactly three songs after tuning in. The advert pool is
+limited to 256 distinct usable files per station. If there are no usable adverts or songs, breaks are skipped.
+
+The commercial break timetable is not currently supported by the co-op sharing protocol. Stations with active
+advert schedules are not shared. Disable commercial breaks to use the ordinary sharing functionality.
+
 ### Song loudness
 
-The library worker measures local tracks during idle intervals using EBU R128 integrated loudness and true peak.
+The library worker measures local tracks, including scheduled adverts, during idle intervals using EBU R128
+integrated loudness and true peak.
 Analysis is throttled to reduce CPU contention; the initial scan can still take time and use CPU. Until a song
 has a valid measurement, it plays at its original level. A fixed gain is applied on the decoding thread,
 preserving the song's dynamics. Measured true peak limits the gain to -1 dBTP before the game's mixer;
@@ -126,6 +196,11 @@ Look for the ViceRadio lines in `ViceHook.log`, in the same folder. It says:
 
 - which lines of `viceradio.ini` were ignored, and stations past 100;
 - how many songs each station has, which folders cannot be read and which files cannot be played;
+- `ViceRadio Enhanced v.2.0.3`: confirms the new build has loaded;
+- `commercial breaks: <station>: <n> ads, about every <n> songs (up to <n> ads)`: confirms the advert pool and schedule;
+- `no usable adverts or music; skipping breaks`: may appear during initial loading before the scan completes.
+  If it persists, check that commercials are enabled, the station has playable music, and the advert folder contains
+  supported audio files;
 - `the game function at 0x... does not match this game build`: the game was updated and ViceRadio has to be too. No
   station is added and the game runs as if ViceRadio was not there;
 - `the game holds no more logos`: the game takes a slot for every logo loaded until it restarts; new logos show after
@@ -155,15 +230,16 @@ in the game's own format, made by the plugin itself.
 | File | Job |
 | --- | --- |
 | `src/lib.rs` | loading, unloading and the loop that runs every frame |
-| `src/stations.rs` | the list of stations, the library worker and loudness analysis scheduling, the saved state |
+| `src/stations.rs` | station list, library worker, advert pool scanning, configuration migration, loudness analysis and saved state |
 | `src/station.rs` | one station: its timetable and its audio, decoded here or fed by another plugin |
-| `src/timetable.rs` | what plays when, from the clock, the shuffle and the song lengths, and skips |
+| `src/timetable.rs` | live station clock, shuffle, song lengths, skips and commercial break integration |
+| `src/advert_schedule.rs` | deterministic scheduling of commercial breaks between complete songs |
 | `src/player.rs` | the thread that decodes the stations being heard and applies per-song gain |
 | `src/loudness.rs` | background loudness analysis, measurement cache, peak-limited gain |
 | `src/library.rs` | finding, reading and decoding the songs |
-| `src/config.rs` | reading and editing `viceradio.ini` |
+| `src/config.rs` | reading and editing `viceradio.ini`, including per-station advert defaults |
 | `src/logo.rs` | pictures to square logos and to the game's texture pools |
-| `src/menu.rs`, `picker.rs`, `canvas.rs`, `keys.rs` | the menu, its folder and picture picker, drawing and keys |
+| `src/menu.rs`, `picker.rs`, `canvas.rs`, `keys.rs` | the menu, including advert controls, folder and picture picker, drawing and keys |
 | `src/share.rs`, `api.rs` | sharing stations in co-op, and the C interface below |
 | `src/vicehook.rs`, `folder.rs` | the ViceHook functions used, and where the files are |
 | `src/larp/` | everything that touches the game: no other file knows one of its addresses |
@@ -199,7 +275,8 @@ signed 16-bit PCM at 48000 Hz (about 1.5 Mbit/s uncompressed: how to compress it
 ViceHook reloads every plugin at once and in no fixed order. Look the functions up when you first need them, keep
 trying while the module is missing, drop them when you unload, and never call them from a thread that outlives a reload.
 
-Each player shares their own stations; the other one's appear after them, up to 100 in all. A station's hash is the
+Each player shares their own eligible stations; the other one's appear after them, up to 100 in all. Stations with
+an active commercial break timetable are excluded until the sharing protocol supports it. A station's hash is the
 same in both games, so a car tuned to it can be matched by hash (`PUSH_ENTITY_RADIO_OVERRIDE` finds ViceRadio's
 stations; `_CHANGE_ENTITY_RADIO_STATION` does not).
 
@@ -252,6 +329,9 @@ void     viceradio_leave(void);
 
 Only the owner of a station can skip its songs; the other player hears the skip with the next list.
 
-## License
+## Credits and license
 
-AGPL-3.0-only ([LICENSE](LICENSE)).
+Original ViceRadio by [Ember-ReD](https://github.com/Ember-ReD/ViceRadio) and contributors.
+Enhanced edition: [Ghosty224/m4a-performance-improvements](https://github.com/Ghosty224/m4a-performance-improvements).
+
+AGPL-3.0-only ([LICENSE](LICENSE)). No original game audio is distributed with this project.
